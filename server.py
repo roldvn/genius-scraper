@@ -3,12 +3,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from genius_scraper.client import search_genius
+from genius_scraper.covers import clear_spotify_token_cache
 from genius_scraper.jobs import job_manager
 from genius_scraper.library import (
     add_album,
@@ -20,7 +21,13 @@ from genius_scraper.library import (
     resolve_media_path,
     validate_item_id,
 )
-from genius_scraper.sync import is_groq_configured, sync_item_all, sync_item_track
+from genius_scraper.settings import (
+    get_public_settings,
+    is_transcription_configured,
+    load_settings,
+    save_settings,
+)
+from genius_scraper.sync import sync_item_all, sync_item_track, test_whisper_backend
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
@@ -74,10 +81,32 @@ def serve_media(item_id: str, filepath: str) -> FileResponse:
 
 @app.get("/api/library")
 def api_library() -> dict:
+    settings = load_settings()
+    ready, label, _ = is_transcription_configured(settings)
     return {
         "items": list_items(),
-        "groqConfigured": is_groq_configured(),
+        "groqConfigured": ready,
+        "syncReady": ready,
+        "syncProviderLabel": label,
+        "playerSettings": settings.get("player") or {},
     }
+
+
+@app.get("/api/settings")
+def api_get_settings() -> dict:
+    return get_public_settings()
+
+
+@app.put("/api/settings")
+def api_update_settings(body: dict = Body(...)) -> dict:
+    save_settings(body)
+    clear_spotify_token_cache()
+    return get_public_settings()
+
+
+@app.post("/api/settings/test-whisper")
+def api_test_whisper(body: dict | None = Body(default=None)) -> dict:
+    return test_whisper_backend(body)
 
 
 @app.get("/api/items/{item_id}")
@@ -168,8 +197,9 @@ def api_sync_item(item_id: str, body: SyncItemRequest) -> dict:
     if item is None:
         raise HTTPException(status_code=404, detail="Ítem no encontrado.")
 
-    if not is_groq_configured():
-        raise HTTPException(status_code=400, detail="Falta GROQ_API_KEY en .env para sincronizar audio.")
+    ready, _, reason = is_transcription_configured()
+    if not ready:
+        raise HTTPException(status_code=400, detail=reason)
 
     if body.trackNumber is not None:
         track = next((t for t in item["tracks"] if t.get("number") == body.trackNumber), None)

@@ -187,16 +187,16 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   syncLabel.className = "checkbox-row";
   const syncCheck = document.createElement("input");
   syncCheck.type = "checkbox";
-  syncCheck.disabled = !appState.groqConfigured;
+  syncCheck.disabled = !appState.syncReady;
   const syncCopy = document.createElement("div");
   const syncTitle = document.createElement("div");
   syncTitle.className = "checkbox-title";
   syncTitle.textContent = "Descargar audio y sincronizar con Whisper";
   const syncHint = document.createElement("div");
   syncHint.className = "checkbox-hint";
-  syncHint.textContent = appState.groqConfigured
-    ? "Si se desmarca, solo guarda portada y letras (puedes sincronizar después)."
-    : "Requiere GROQ_API_KEY en .env para habilitar la sincronización automática.";
+  syncHint.textContent = appState.syncReady
+    ? `Motor activo: ${appState.syncProviderLabel || "Whisper"}. Si se desmarca, solo guarda portada y letras.`
+    : "Configura un motor Whisper en Ajustes para habilitar la sincronización automática.";
   syncCopy.appendChild(syncTitle);
   syncCopy.appendChild(syncHint);
   syncLabel.appendChild(syncCheck);

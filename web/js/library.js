@@ -37,7 +37,7 @@ function createJobRow(job) {
 }
 
 export function mountLibrary(container, callbacks) {
-  const { onOpenAddModal, onSyncItem, onDeleteItem } = callbacks;
+  const { onOpenAddModal, onOpenSettingsModal, onSyncItem, onDeleteItem } = callbacks;
 
   const shell = document.createElement("div");
   shell.className = "library-shell";
@@ -93,6 +93,16 @@ export function mountLibrary(container, callbacks) {
     pills.appendChild(btn);
   });
 
+  const settingsBtn = document.createElement("button");
+  settingsBtn.type = "button";
+  settingsBtn.className = "secondary-btn";
+  settingsBtn.title = "Configuración de Whisper, portadas y reproductor";
+  settingsBtn.appendChild(icon("settings", 15));
+  settingsBtn.appendChild(document.createTextNode("Ajustes"));
+  settingsBtn.addEventListener("click", () => {
+    if (onOpenSettingsModal) onOpenSettingsModal();
+  });
+
   const addBtn = document.createElement("button");
   addBtn.type = "button";
   addBtn.className = "primary-btn";
@@ -102,6 +112,7 @@ export function mountLibrary(container, callbacks) {
 
   controls.appendChild(searchPill);
   controls.appendChild(pills);
+  controls.appendChild(settingsBtn);
   controls.appendChild(addBtn);
 
   header.appendChild(titleGroup);
@@ -114,7 +125,6 @@ export function mountLibrary(container, callbacks) {
   metaRow.className = "library-meta-row";
   const countLabel = document.createElement("span");
   const hintLabel = document.createElement("span");
-  hintLabel.textContent = "Genius · Portadas Streaming · Whisper Sync";
   metaRow.appendChild(countLabel);
   metaRow.appendChild(hintLabel);
 
@@ -166,6 +176,9 @@ export function mountLibrary(container, callbacks) {
     const albumsCount = appState.items.filter((i) => i.type === "album").length;
     const songsCount = appState.items.filter((i) => i.type === "song").length;
     countLabel.textContent = `${filtered.length} mostrados · ${albumsCount} álbumes · ${songsCount} canciones`;
+    hintLabel.textContent = appState.syncProviderLabel
+      ? `Motor: ${appState.syncProviderLabel}`
+      : "Genius · Portadas Streaming";
 
     gridWrap.innerHTML = "";
 
@@ -267,7 +280,7 @@ export function mountLibrary(container, callbacks) {
       openBtn.addEventListener("click", () => navigateToItem(item.id));
       actions.appendChild(openBtn);
 
-      if (appState.groqConfigured && item.syncedTrackCount < item.trackCount) {
+      if (appState.syncReady && item.syncedTrackCount < item.trackCount) {
         const syncBtn = document.createElement("button");
         syncBtn.type = "button";
         syncBtn.className = "card-action-btn";

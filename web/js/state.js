@@ -1,6 +1,13 @@
 export const appState = {
   items: [],
   groqConfigured: false,
+  syncReady: false,
+  syncProviderLabel: "",
+  playerSettings: {
+    defaultOffset: 0.0,
+    autoAdvance: true,
+    defaultFullMode: false,
+  },
   jobs: [],
   filterType: "all", // "all" | "album" | "song"
   searchQuery: "",

@@ -1,32 +1,18 @@
-import os
 import re
 import time
 import unicodedata
-from pathlib import Path
 
 import requests
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-ENV_PATH = BASE_DIR / ".env"
+from genius_scraper.settings import get_effective_spotify_credentials, load_settings
 
 _SPOTIFY_TOKEN_CACHE: dict[str, object] = {"token": "", "expires_at": 0.0}
 
 
-def _read_env_var(name: str) -> str:
-    val = os.environ.get(name)
-    if val:
-        return val.strip()
-    if ENV_PATH.exists():
-        for raw_line in ENV_PATH.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            if key.strip() == name:
-                cleaned = value.strip().strip('"').strip("'")
-                if cleaned:
-                    return cleaned
-    return ""
+def clear_spotify_token_cache() -> None:
+    """Limpia la caché del token de Spotify tras cambiar credenciales."""
+    _SPOTIFY_TOKEN_CACHE["token"] = ""
+    _SPOTIFY_TOKEN_CACHE["expires_at"] = 0.0
 
 
 def _norm_tokens(text: str) -> set[str]:
@@ -86,8 +72,7 @@ def _get_spotify_access_token() -> str:
     if cached and now < float(_SPOTIFY_TOKEN_CACHE.get("expires_at") or 0.0):
         return str(cached)
 
-    client_id = _read_env_var("SPOTIFY_CLIENT_ID")
-    client_secret = _read_env_var("SPOTIFY_CLIENT_SECRET")
+    client_id, client_secret, _ = get_effective_spotify_credentials()
     if not client_id or not client_secret:
         return ""
 
@@ -201,18 +186,24 @@ def resolve_best_cover_url(
     spotify_url: str | None = None,
     genius_cover_url: str | None = None,
 ) -> str | None:
-    """Resuelve la mejor portada disponible: Spotify oEmbed -> Spotify API -> Deezer HD -> Genius."""
-    if spotify_url:
-        oembed = fetch_spotify_oembed(spotify_url)
-        if oembed and oembed.get("thumbnailUrl"):
-            return oembed["thumbnailUrl"]
+    """Resuelve la mejor portada según la fuente configurada (auto/spotify/deezer/genius)."""
+    source = (load_settings().get("audio") or {}).get("coverSource") or "auto"
 
-    sp_cover = fetch_spotify_cover(artist, title, kind=kind)
-    if sp_cover:
-        return sp_cover
+    if source == "genius":
+        return genius_cover_url
 
-    dz_cover = fetch_deezer_cover(artist, title, kind=kind)
-    if dz_cover:
-        return dz_cover
+    if source in ("auto", "spotify"):
+        if spotify_url:
+            oembed = fetch_spotify_oembed(spotify_url)
+            if oembed and oembed.get("thumbnailUrl"):
+                return oembed["thumbnailUrl"]
+        sp_cover = fetch_spotify_cover(artist, title, kind=kind)
+        if sp_cover:
+            return sp_cover
+
+    if source in ("auto", "deezer"):
+        dz_cover = fetch_deezer_cover(artist, title, kind=kind)
+        if dz_cover:
+            return dz_cover
 
     return genius_cover_url

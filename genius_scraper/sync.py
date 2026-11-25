@@ -11,14 +11,23 @@ from typing import Callable
 
 import requests
 
+from genius_scraper.settings import (
+    _deep_merge,
+    _sanitize_settings,
+    detect_local_whisper,
+    get_effective_groq_key,
+    get_effective_openai_key,
+    is_transcription_configured,
+    load_settings,
+)
 from genius_scraper.utils import sanitize_name
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-ENV_PATH = BASE_DIR / ".env"
 ITEMS_DIR = BASE_DIR / "library" / "items"
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MODEL = "whisper-large-v3"
+_LOCAL_MODEL_CACHE: dict[tuple[str, str, str, str], object] = {}
 
 SPANISH_CONTRACTIONS = {
     "pa": "para",
@@ -49,33 +58,18 @@ ENGLISH_MARKERS = {
 ProgressCallback = Callable[[str, str, int, int], None]
 
 
-def _read_env_groq_key() -> str:
-    if os.environ.get("GROQ_API_KEY"):
-        return os.environ["GROQ_API_KEY"].strip()
-    if ENV_PATH.exists():
-        for raw_line in ENV_PATH.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            if key.strip() == "GROQ_API_KEY":
-                cleaned = value.strip().strip('"').strip("'")
-                if cleaned:
-                    return cleaned
-    return ""
-
-
 def is_groq_configured() -> bool:
-    """Comprueba si GROQ_API_KEY está configurada en entorno o .env."""
-    return bool(_read_env_groq_key())
+    """Comprueba si el motor de transcripción configurado está listo."""
+    ready, _, _ = is_transcription_configured()
+    return ready
 
 
 def load_groq_api_key() -> str:
-    """Lee GROQ_API_KEY desde .env o variables de entorno sin exponerla."""
-    key = _read_env_groq_key()
+    """Lee GROQ_API_KEY desde Ajustes, .env o variables de entorno."""
+    key, _ = get_effective_groq_key()
     if key:
         return key
-    raise RuntimeError("No se encontró GROQ_API_KEY en .env ni en el entorno.")
+    raise RuntimeError("No se encontró GROQ_API_KEY en Ajustes, .env ni en el entorno.")
 
 
 def format_ts(seconds: float) -> str:
@@ -245,12 +239,13 @@ def search_youtube_url(artist: str, album: str, title: str) -> dict:
     return best_entry
 
 
-def download_audio(url: str, output_mp3: Path, force: bool = False) -> Path:
+def download_audio(url: str, output_mp3: Path, force: bool = False, quality: str | None = None) -> Path:
     """Descarga el audio en MP3 usando yt-dlp."""
     output_mp3.parent.mkdir(parents=True, exist_ok=True)
     if output_mp3.exists() and not force:
         return output_mp3
 
+    audio_quality = quality or (load_settings().get("audio") or {}).get("quality") or "192K"
     template = str(output_mp3.with_suffix(".%(ext)s"))
     base_cmd = [
         sys.executable,
@@ -260,7 +255,7 @@ def download_audio(url: str, output_mp3: Path, force: bool = False) -> Path:
         "-f", "bestaudio/best",
         "-x",
         "--audio-format", "mp3",
-        "--audio-quality", "192K",
+        "--audio-quality", audio_quality,
         "--no-playlist",
         "-o", template,
     ]
@@ -329,17 +324,19 @@ def slice_audio_window(source_16k: Path, start: float, end: float, out_mp3: Path
     return out_mp3
 
 
-def transcribe_audio_groq(
+def _transcribe_http_whisper(
     audio_path: Path,
+    api_url: str,
     api_key: str,
+    model: str,
     prompt: str = "",
-    language: str | None = "es",
+    language: str | None = None,
     temperature: str = "0",
 ) -> dict:
-    """Transcribe un archivo de audio en Groq Whisper con marcas de tiempo por palabra."""
-    headers = {"Authorization": f"Bearer {api_key}"}
+    """Transcribe usando un endpoint compatible con OpenAI Whisper API (Groq / OpenAI / local)."""
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     data: list[tuple[str, str]] = [
-        ("model", GROQ_MODEL),
+        ("model", model),
         ("response_format", "verbose_json"),
         ("timestamp_granularities[]", "word"),
         ("timestamp_granularities[]", "segment"),
@@ -354,14 +351,14 @@ def transcribe_audio_groq(
     for attempt in range(5):
         with audio_path.open("rb") as fh:
             resp = requests.post(
-                GROQ_API_URL,
+                api_url,
                 headers=headers,
                 data=data,
                 files={"file": (audio_path.name, fh, "audio/mpeg")},
-                timeout=120,
+                timeout=180,
             )
         if resp.status_code == 200:
-            time.sleep(0.8)
+            time.sleep(0.4)
             return resp.json()
         last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
         if resp.status_code in (429, 500, 502, 503, 504) and attempt < 4:
@@ -371,11 +368,218 @@ def transcribe_audio_groq(
             except ValueError:
                 retry_after = 0.0
             wait_s = max(retry_after, 4.0 * (attempt + 1))
-            print(f"  Groq {resp.status_code}, reintentando en {wait_s:.1f}s...")
+            print(f"  Whisper API {resp.status_code}, reintentando en {wait_s:.1f}s...")
             time.sleep(wait_s)
             continue
         break
-    raise RuntimeError(f"Error en Groq Whisper: {last_err}")
+    raise RuntimeError(f"Error en Whisper API ({api_url}): {last_err}")
+
+
+def _transcribe_local_whisper(
+    audio_path: Path,
+    model_name: str,
+    device: str = "auto",
+    compute_type: str = "auto",
+    prompt: str = "",
+    language: str | None = None,
+    temperature: float = 0.0,
+) -> dict:
+    """Transcribe en local usando faster-whisper o openai-whisper."""
+    local_info = detect_local_whisper()
+    if not local_info["installed"]:
+        raise RuntimeError(
+            "No hay motor local de Whisper instalado (ejecuta: uv add faster-whisper)."
+        )
+
+    engine = local_info["engine"]
+    if engine == "faster-whisper":
+        from faster_whisper import WhisperModel
+
+        dev = device if device in ("cpu", "cuda") else "auto"
+        ct = compute_type if compute_type in ("int8", "float16", "float32") else "default"
+        cache_key = ("faster-whisper", model_name, dev, ct)
+        model = _LOCAL_MODEL_CACHE.get(cache_key)
+        if model is None:
+            model = WhisperModel(model_name, device=dev, compute_type=ct)
+            _LOCAL_MODEL_CACHE[cache_key] = model
+
+        segments_iter, _ = model.transcribe(
+            str(audio_path),
+            language=language or None,
+            initial_prompt=prompt or None,
+            word_timestamps=True,
+            temperature=temperature,
+        )
+        words: list[dict] = []
+        segments: list[dict] = []
+        for seg in segments_iter:
+            segments.append({
+                "start": float(seg.start),
+                "end": float(seg.end),
+                "text": (seg.text or "").strip(),
+            })
+            for w in getattr(seg, "words", None) or []:
+                txt = (w.word or "").strip()
+                if txt:
+                    words.append({
+                        "word": txt,
+                        "start": float(w.start),
+                        "end": float(w.end),
+                    })
+        return {"words": words, "segments": segments}
+
+    import whisper
+
+    dev = "cpu" if device == "cpu" else None
+    cache_key = ("openai-whisper", model_name, dev or "auto", "default")
+    model = _LOCAL_MODEL_CACHE.get(cache_key)
+    if model is None:
+        model = whisper.load_model(model_name, device=dev)
+        _LOCAL_MODEL_CACHE[cache_key] = model
+
+    res = model.transcribe(
+        str(audio_path),
+        language=language or None,
+        initial_prompt=prompt or None,
+        word_timestamps=True,
+        temperature=temperature,
+    )
+    words = []
+    segments = []
+    for seg in res.get("segments") or []:
+        segments.append({
+            "start": float(seg.get("start", 0.0)),
+            "end": float(seg.get("end", 0.0)),
+            "text": (seg.get("text") or "").strip(),
+        })
+        for w in seg.get("words") or []:
+            txt = (w.get("word") or "").strip()
+            if txt:
+                words.append({
+                    "word": txt,
+                    "start": float(w.get("start", 0.0)),
+                    "end": float(w.get("end", 0.0)),
+                })
+    return {"words": words, "segments": segments}
+
+
+def transcribe_audio(
+    audio_path: Path,
+    prompt: str = "",
+    language: str | None = "es",
+    temperature: str = "0",
+    settings: dict | None = None,
+) -> dict:
+    """Transcribe un audio usando el proveedor configurado (groq, openai o local)."""
+    s = settings or load_settings()
+    w = s.get("whisper") or {}
+    provider = w.get("provider") or "groq"
+
+    if provider == "groq":
+        key, _ = get_effective_groq_key(s)
+        if not key:
+            raise RuntimeError("Falta GROQ_API_KEY en Ajustes o en .env.")
+        return _transcribe_http_whisper(
+            audio_path=audio_path,
+            api_url=GROQ_API_URL,
+            api_key=key,
+            model=w.get("groqModel") or GROQ_MODEL,
+            prompt=prompt,
+            language=language,
+            temperature=temperature,
+        )
+
+    if provider == "openai":
+        base_url = (w.get("openaiBaseUrl") or "https://api.openai.com/v1").rstrip("/")
+        key, _ = get_effective_openai_key(s)
+        return _transcribe_http_whisper(
+            audio_path=audio_path,
+            api_url=f"{base_url}/audio/transcriptions",
+            api_key=key,
+            model=w.get("openaiModel") or "whisper-1",
+            prompt=prompt,
+            language=language,
+            temperature=temperature,
+        )
+
+    if provider == "local":
+        try:
+            temp_val = float(temperature)
+        except ValueError:
+            temp_val = 0.0
+        return _transcribe_local_whisper(
+            audio_path=audio_path,
+            model_name=w.get("localModel") or "small",
+            device=w.get("localDevice") or "auto",
+            compute_type=w.get("localComputeType") or "auto",
+            prompt=prompt,
+            language=language,
+            temperature=temp_val,
+        )
+
+    raise RuntimeError(f"Proveedor Whisper desconocido: {provider}")
+
+
+def test_whisper_backend(override: dict | None = None) -> dict:
+    """Comprueba la conectividad o disponibilidad del motor Whisper sin transcribir audio."""
+    base = load_settings()
+    if override:
+        merged = _sanitize_settings(_deep_merge(base, override))
+        if isinstance((override.get("whisper") or {}), dict):
+            w_ov = override["whisper"]
+            if not str(w_ov.get("groqApiKey") or "").strip():
+                merged["whisper"]["groqApiKey"] = base["whisper"]["groqApiKey"]
+            if not str(w_ov.get("openaiApiKey") or "").strip():
+                merged["whisper"]["openaiApiKey"] = base["whisper"]["openaiApiKey"]
+    else:
+        merged = base
+
+    w = merged["whisper"]
+    provider = w["provider"]
+
+    if provider == "groq":
+        key, _ = get_effective_groq_key(merged)
+        if not key:
+            return {"ok": False, "message": "Falta la clave API de Groq (GROQ_API_KEY)."}
+        try:
+            resp = requests.get(
+                "https://api.groq.com/openai/v1/models",
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=10,
+            )
+            if resp.status_code == 200:
+                return {"ok": True, "message": f"Conexión correcta con Groq ({w['groqModel']})."}
+            return {"ok": False, "message": f"Groq respondió HTTP {resp.status_code}."}
+        except requests.RequestException as exc:
+            return {"ok": False, "message": f"Error de red al conectar con Groq: {exc}"}
+
+    if provider == "openai":
+        base_url = (w.get("openaiBaseUrl") or "").rstrip("/")
+        if not base_url:
+            return {"ok": False, "message": "Indica una URL base válida."}
+        key, _ = get_effective_openai_key(merged)
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        try:
+            resp = requests.get(f"{base_url}/models", headers=headers, timeout=10)
+            if resp.status_code == 200:
+                return {"ok": True, "message": f"Endpoint accesible ({w['openaiModel']})."}
+            return {"ok": False, "message": f"El endpoint respondió HTTP {resp.status_code}."}
+        except requests.RequestException as exc:
+            return {"ok": False, "message": f"No se pudo conectar a {base_url}: {exc}"}
+
+    if provider == "local":
+        info = detect_local_whisper()
+        if not info["installed"]:
+            return {
+                "ok": False,
+                "message": "No instalado. Ejecuta `uv add faster-whisper` para usar Whisper en local.",
+            }
+        return {
+            "ok": True,
+            "message": f"Motor local listo: {info['engine']} (modelo {w['localModel']}, dispositivo {w['localDevice']}).",
+        }
+
+    return {"ok": False, "message": f"Proveedor no soportado: {provider}"}
 
 
 def filter_whisper_bursts(words: list[dict]) -> list[dict]:
@@ -643,11 +847,12 @@ def refine_low_confidence_windows(
     alignments: dict[int, dict],
     source_16k: Path,
     duration: float,
-    api_key: str,
     sync_cache_dir: Path,
     slug: str,
     track_num: int,
     force_transcribe: bool = False,
+    forced_language: str | None = None,
+    settings: dict | None = None,
 ) -> tuple[dict[int, dict], dict[int, int]]:
     """Pasada 2: re-transcribe ventanas focalizadas (<=18s) para versos con baja confianza o desfase."""
     n = len(lines)
@@ -727,7 +932,7 @@ def refine_low_confidence_windows(
 
             ctx_indices = list(range(max(0, g_start - 1), min(n, g_end + 3)))
             target_indices = list(range(g_start, g_end + 1))
-            lang = detect_whisper_language(lines, target_indices)
+            lang = forced_language or detect_whisper_language(lines, target_indices)
 
             sub_windows: list[tuple[float, float]] = []
             if (win_end - win_start) <= 20.0:
@@ -753,9 +958,9 @@ def refine_low_confidence_windows(
                     win_resp = json.loads(win_json_path.read_text(encoding="utf-8"))
                 else:
                     slice_audio_window(source_16k, sub_s, sub_e, win_mp3)
-                    win_resp = transcribe_audio_groq(win_mp3, api_key, prompt="", language=lang, temperature="0")
+                    win_resp = transcribe_audio(win_mp3, prompt="", language=lang, temperature="0", settings=settings)
                     if (sub_e - sub_s) >= 3.0 and len(extract_words(win_resp)) < 4:
-                        win_resp_t = transcribe_audio_groq(win_mp3, api_key, prompt="", language=lang, temperature="0.2")
+                        win_resp_t = transcribe_audio(win_mp3, prompt="", language=lang, temperature="0.2", settings=settings)
                         if len(extract_words(win_resp_t)) > len(extract_words(win_resp)):
                             win_resp = win_resp_t
                     win_json_path.write_text(json.dumps(win_resp, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -947,7 +1152,15 @@ def sync_item_track(
     title = track["title"]
     slug = sanitize_name(title) or f"track-{track_number}"
 
-    api_key = load_groq_api_key()
+    settings = load_settings()
+    ready, provider_label, reason = is_transcription_configured(settings)
+    if not ready:
+        raise RuntimeError(reason)
+
+    pref_lang = (settings.get("whisper") or {}).get("language") or "auto"
+    forced_language = None if pref_lang == "auto" else pref_lang
+    audio_quality = (settings.get("audio") or {}).get("quality") or "192K"
+
     audio_dir = item_dir / "audio"
     sync_cache_dir = item_dir / "sync_cache"
     mp3_path = audio_dir / f"{track_number:02d}-{slug}.mp3"
@@ -974,13 +1187,13 @@ def sync_item_track(
                 f"Audio seleccionado: {yt_title} | canal: {yt_channel} "
                 f"| duración: {cand.get('duration')}s | {url}"
             )
-        download_audio(url, mp3_path, force=force_download)
+        download_audio(url, mp3_path, force=force_download, quality=audio_quality)
 
     duration = probe_duration(mp3_path)
     print(f"Duración exacta: {format_ts(duration)} ({duration:.2f}s)")
 
     if progress_cb:
-        progress_cb("syncing", f"{step_idx}/{step_total} · Sincronizando letra: {title}", step_idx, step_total)
+        progress_cb("syncing", f"{step_idx}/{step_total} · Sincronizando letra ({provider_label}): {title}", step_idx, step_total)
 
     mp3_16k = sync_cache_dir / f"{track_number:02d}-{slug}-16k.mp3"
     prepare_16k_mp3(mp3_path, mp3_16k, force=force_download)
@@ -990,13 +1203,13 @@ def sync_item_track(
         pass1_resp = json.loads(pass1_json_path.read_text(encoding="utf-8"))
         print("Pasada 1 cargada de caché.")
     else:
-        print("Ejecutando Pasada 1 con Groq whisper-large-v3...")
-        lang_p1 = detect_whisper_language(track["lines"], list(range(len(track["lines"]))))
-        pass1_resp = transcribe_audio_groq(mp3_16k, api_key, prompt="", language=lang_p1)
+        print(f"Ejecutando Pasada 1 con {provider_label}...")
+        lang_p1 = forced_language or detect_whisper_language(track["lines"], list(range(len(track["lines"]))))
+        pass1_resp = transcribe_audio(mp3_16k, prompt="", language=lang_p1, settings=settings)
         words_try = extract_words(pass1_resp)
         if duration > 45.0 and len(words_try) < max(8, len(track["lines"])):
             print(f"Pasada 1 devolvió pocas palabras ({len(words_try)}); reintentando sin idioma forzado...")
-            pass1_alt = transcribe_audio_groq(mp3_16k, api_key, prompt="", language=None)
+            pass1_alt = transcribe_audio(mp3_16k, prompt="", language=None, settings=settings)
             if len(extract_words(pass1_alt)) > len(words_try):
                 pass1_resp = pass1_alt
         sync_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1011,11 +1224,12 @@ def sync_item_track(
         alignments,
         mp3_16k,
         duration,
-        api_key,
         sync_cache_dir,
         slug,
         track_number,
         force_transcribe=force_transcribe,
+        forced_language=forced_language,
+        settings=settings,
     )
 
     calibrated = finalize_timestamps(track["lines"], alignments, pass_used, duration)

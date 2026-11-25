@@ -8,6 +8,7 @@ import {
 import { openAddModal } from "./add-modal.js";
 import { mountLibrary } from "./library.js";
 import { mountPlayer } from "./player.js";
+import { openSettingsModal } from "./settings-modal.js";
 import { appState, navigateToLibrary, parseRoute } from "./state.js";
 
 const appRoot = document.getElementById("app");
@@ -21,7 +22,12 @@ let knownDoneJobIds = new Set();
 async function refreshLibraryData() {
   const data = await fetchLibrary();
   appState.items = data.items || [];
-  appState.groqConfigured = Boolean(data.groqConfigured);
+  appState.syncReady = Boolean(data.syncReady ?? data.groqConfigured);
+  appState.groqConfigured = appState.syncReady;
+  appState.syncProviderLabel = data.syncProviderLabel || "";
+  if (data.playerSettings) {
+    appState.playerSettings = data.playerSettings;
+  }
   if (currentView && typeof currentView.refresh === "function") {
     currentView.refresh();
   }
@@ -98,6 +104,25 @@ function handleOpenAddModal() {
   });
 }
 
+function handleOpenSettingsModal() {
+  openSettingsModal(modalRoot, {
+    async onSaved(updatedSettings) {
+      const st = updatedSettings?.status || {};
+      appState.syncReady = Boolean(st.syncReady);
+      appState.groqConfigured = appState.syncReady;
+      appState.syncProviderLabel = st.syncProviderLabel || "";
+      if (updatedSettings?.player) {
+        appState.playerSettings = updatedSettings.player;
+      }
+      await refreshLibraryData();
+      if (currentView && typeof currentView.getItemId === "function") {
+        const currentItem = await fetchItem(currentView.getItemId());
+        currentView.updateItem(currentItem);
+      }
+    },
+  });
+}
+
 async function handleSyncItem(item) {
   try {
     await submitSync(item.id, { onlyUnsynced: true });
@@ -152,6 +177,7 @@ async function renderRoute() {
       document.title = `${item.artist} — ${item.title}`;
       currentView = mountPlayer(appRoot, item, route.trackNumber, {
         onRequestSync: handleSyncFromPlayer,
+        onOpenSettings: handleOpenSettingsModal,
       });
     } catch {
       navigateToLibrary();
@@ -167,6 +193,7 @@ async function renderRoute() {
   document.title = "Fonoteca — Letras sincronizadas";
   currentView = mountLibrary(appRoot, {
     onOpenAddModal: handleOpenAddModal,
+    onOpenSettingsModal: handleOpenSettingsModal,
     onSyncItem: handleSyncItem,
     onDeleteItem: handleDeleteItem,
   });

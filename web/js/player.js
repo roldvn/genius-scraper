@@ -45,10 +45,10 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   const state = {
     trackIndex: startIdx,
     lineIndex: -1,
-    fullMode: false,
+    fullMode: Boolean(appState.playerSettings?.defaultFullMode),
     overlayOpen: false,
     autoSync: true,
-    syncOffset: 0.0,
+    syncOffset: Number(appState.playerSettings?.defaultOffset ?? 0.0),
     progressByTrack: {},
     volume: loadSavedVolume(),
     muted: false,
@@ -104,6 +104,12 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   trackStrip.setAttribute("aria-label", "Pistas del álbum");
   trackStrip.hidden = isSingle;
 
+  const railRight = document.createElement("div");
+  railRight.style.display = "flex";
+  railRight.style.alignItems = "center";
+  railRight.style.gap = "8px";
+  railRight.style.flexShrink = "0";
+
   const tracklistBtn = document.createElement("button");
   tracklistBtn.type = "button";
   tracklistBtn.className = "rail-toggle";
@@ -112,9 +118,23 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   tracklistBtn.appendChild(icon("listMusic", 15));
   tracklistBtn.appendChild(document.createTextNode("Tracklist"));
 
+  const settingsBtn = document.createElement("button");
+  settingsBtn.type = "button";
+  settingsBtn.className = "rail-toggle";
+  settingsBtn.title = "Configuración";
+  settingsBtn.setAttribute("aria-label", "Configuración");
+  settingsBtn.appendChild(icon("settings", 15));
+  settingsBtn.addEventListener("click", () => {
+    settingsBtn.blur();
+    if (callbacks.onOpenSettings) callbacks.onOpenSettings();
+  });
+
+  railRight.appendChild(tracklistBtn);
+  railRight.appendChild(settingsBtn);
+
   topRail.appendChild(railLeft);
   topRail.appendChild(trackStrip);
-  topRail.appendChild(tracklistBtn);
+  topRail.appendChild(railRight);
 
   const stage = document.createElement("main");
   stage.className = "stage";
@@ -456,7 +476,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     if (overlay.hidden) return;
 
     const hasUnsynced = tracks.some((t) => !isTrackSynced(t) && (t.lines || []).length > 0);
-    overlaySyncAllBtn.hidden = !appState.groqConfigured || !hasUnsynced;
+    overlaySyncAllBtn.hidden = !appState.syncReady || !hasUnsynced;
 
     sleeveGrid.innerHTML = "";
     tracks.forEach((track, idx) => {
@@ -527,7 +547,10 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     autoBtn.hidden = !synced;
     offsetPill.hidden = !synced;
     volumeGroup.hidden = !synced;
-    syncTrackBtn.hidden = synced || total === 0 || !appState.groqConfigured;
+    syncTrackBtn.hidden = synced || total === 0 || !appState.syncReady;
+    if (appState.syncProviderLabel) {
+      syncTrackBtn.title = `Sincronizar con ${appState.syncProviderLabel}`;
+    }
     seekTrack.classList.toggle("is-scrubbable", synced);
 
     if (synced) {
@@ -684,7 +707,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     readyContent.appendChild(readyMeta);
     readyContent.appendChild(readyPrompt);
 
-    if (!isTrackSynced(track) && appState.groqConfigured) {
+    if (!isTrackSynced(track) && appState.syncReady) {
       const cta = document.createElement("button");
       cta.type = "button";
       cta.className = "ready-sync-cta";
@@ -1167,7 +1190,8 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     stopSyncLoop();
     syncTeleprompterToAudio();
     renderDock();
-    if (isAutoActive() && state.trackIndex < tracks.length - 1) {
+    const shouldAdvance = appState.playerSettings?.autoAdvance !== false;
+    if (shouldAdvance && isAutoActive() && state.trackIndex < tracks.length - 1) {
       selectTrack(state.trackIndex + 1, true);
     }
   });

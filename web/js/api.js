@@ -61,3 +61,21 @@ export function fetchJobs() {
 export function fetchJob(jobId) {
   return request(`/api/jobs/${encodeURIComponent(jobId)}`);
 }
+
+export function fetchSettings() {
+  return request("/api/settings");
+}
+
+export function updateSettings(body) {
+  return request("/api/settings", {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+}
+
+export function testWhisperBackend(body = null) {
+  return request("/api/settings/test-whisper", {
+    method: "POST",
+    body: JSON.stringify(body || {}),
+  });
+}
