@@ -1,0 +1,1113 @@
+import difflib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from typing import Callable
+
+import requests
+
+from genius_scraper.utils import sanitize_name
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+ENV_PATH = BASE_DIR / ".env"
+ITEMS_DIR = BASE_DIR / "library" / "items"
+
+GROQ_API_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_MODEL = "whisper-large-v3"
+
+SPANISH_CONTRACTIONS = {
+    "pa": "para",
+    "pal": "para",
+    "to": "todo",
+    "tos": "todos",
+    "na": "nada",
+    "ta": "esta",
+    "toy": "estoy",
+    "tas": "estas",
+    "vamo": "vamos",
+    "vamonos": "vamonos",
+    "mira": "mira",
+}
+
+SPANISH_MARKERS = {
+    "que", "de", "la", "el", "en", "y", "por", "para", "con", "los", "las",
+    "una", "uno", "como", "pero", "mas", "mi", "tu", "te", "me", "se", "no",
+    "si", "yo", "del", "al", "es", "son", "todo", "nada", "solo", "cuando",
+}
+
+ENGLISH_MARKERS = {
+    "the", "and", "in", "got", "pretty", "ass", "bitch", "sunshine",
+    "night", "ride", "life", "with", "you", "my", "bougie", "yeah", "boy",
+    "that", "this", "for", "your", "from", "all", "are", "was", "have",
+}
+
+ProgressCallback = Callable[[str, str, int, int], None]
+
+
+def _read_env_groq_key() -> str:
+    if os.environ.get("GROQ_API_KEY"):
+        return os.environ["GROQ_API_KEY"].strip()
+    if ENV_PATH.exists():
+        for raw_line in ENV_PATH.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key.strip() == "GROQ_API_KEY":
+                cleaned = value.strip().strip('"').strip("'")
+                if cleaned:
+                    return cleaned
+    return ""
+
+
+def is_groq_configured() -> bool:
+    """Comprueba si GROQ_API_KEY está configurada en entorno o .env."""
+    return bool(_read_env_groq_key())
+
+
+def load_groq_api_key() -> str:
+    """Lee GROQ_API_KEY desde .env o variables de entorno sin exponerla."""
+    key = _read_env_groq_key()
+    if key:
+        return key
+    raise RuntimeError("No se encontró GROQ_API_KEY en .env ni en el entorno.")
+
+
+def format_ts(seconds: float) -> str:
+    """Formatea segundos como MM:SS.cc."""
+    seconds = max(0.0, seconds)
+    mins = int(seconds // 60)
+    rem = seconds - mins * 60
+    return f"{mins:02d}:{rem:05.2f}"
+
+
+def strip_accents(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+
+
+def normalize_phonetic(token: str) -> str:
+    """Normalización fonética tolerante para rap en español e inglés."""
+    t = strip_accents(token.lower())
+    t = re.sub(r"[^a-z0-9]", "", t)
+    if not t:
+        return ""
+    if t.endswith("ao") and len(t) >= 4:
+        t = t[:-2] + "ado"
+    t = t.replace("ch", "C")
+    t = t.replace("ll", "y")
+    t = t.replace("qu", "k")
+    t = re.sub(r"c([ei])", r"s\1", t)
+    t = re.sub(r"g([ei])", r"j\1", t)
+    t = t.replace("z", "s")
+    t = t.replace("v", "b")
+    t = t.replace("c", "k")
+    t = t.replace("h", "")
+    t = re.sub(r"(.)\1+", r"\1", t)
+    t = t.replace("C", "ch")
+    return t
+
+
+def token_forms(raw_token: str) -> list[str]:
+    """Devuelve variantes normalizadas de un token (incluyendo contracciones)."""
+    base = strip_accents(raw_token.lower())
+    base_clean = re.sub(r"[^a-z0-9]", "", base)
+    forms: list[str] = []
+    if base_clean:
+        forms.append(normalize_phonetic(base_clean))
+        if base_clean in SPANISH_CONTRACTIONS:
+            forms.append(normalize_phonetic(SPANISH_CONTRACTIONS[base_clean]))
+    return [f for f in dict.fromkeys(forms) if f]
+
+
+def token_similarity(lyric_token: str, whisper_token: str) -> float:
+    """Similitud en [0, 1] entre una palabra de la letra y una de Whisper."""
+    l_forms = token_forms(lyric_token)
+    w_forms = token_forms(whisper_token)
+    if not l_forms or not w_forms:
+        return 0.0
+    best = 0.0
+    for lf in l_forms:
+        for wf in w_forms:
+            if lf == wf:
+                return 1.0
+            ratio = difflib.SequenceMatcher(None, lf, wf).ratio()
+            if ratio > best:
+                best = ratio
+    return best
+
+
+def tokenize_lyric_line(text: str) -> list[tuple[str, bool]]:
+    """Tokeniza un verso marcando si cada palabra pertenece a un ad-lib entre paréntesis."""
+    tokens: list[tuple[str, bool]] = []
+    paren_depth = 0
+    for part in re.findall(r"\(|\)|[^\s()]+", text):
+        if part == "(":
+            paren_depth += 1
+            continue
+        if part == ")":
+            paren_depth = max(0, paren_depth - 1)
+            continue
+        for sub in re.split(r"[-—/]+", part):
+            cleaned = re.sub(r"^[^\w]+|[^\w]+$", "", sub, flags=re.UNICODE)
+            if cleaned and any(ch.isalnum() for ch in cleaned):
+                tokens.append((cleaned, paren_depth > 0))
+    return tokens
+
+
+def score_youtube_candidate(entry: dict, artist: str, title: str) -> float:
+    """Puntúa resultados de yt-dlp priorizando audio oficial."""
+    cand_title = (entry.get("title") or "").lower()
+    channel = (entry.get("channel") or entry.get("uploader") or "").lower()
+    duration = entry.get("duration") or 0
+
+    title_norm = strip_accents(title.lower())
+    cand_norm = strip_accents(cand_title)
+    artist_norm = strip_accents(artist.lower())
+
+    score = 0.0
+    if "topic" in channel and artist_norm in strip_accents(channel):
+        score += 130.0
+    elif artist_norm in strip_accents(channel):
+        score += 90.0
+
+    if title_norm in cand_norm:
+        score += 65.0
+    if artist_norm in cand_norm:
+        score += 30.0
+    if "audio" in cand_norm or "official" in cand_norm:
+        score += 15.0
+
+    bad_terms = [
+        "slowed", "reverb", "remix", "cover", "type beat", "instrumental",
+        "karaoke", "nightcore", "8d", "live", "en vivo", "concierto",
+        "reaction", "reaccion", "tutorial", "lyrics video fan", "sped up",
+        "full album", "album completo", "disco completo", "playlist",
+    ]
+    for bad in bad_terms:
+        if bad in cand_norm:
+            score -= 150.0
+
+    if 60 <= duration <= 420:
+        score += 50.0
+    elif duration and (duration < 45 or duration > 480):
+        score -= 100.0
+
+    return score
+
+
+def search_youtube_url(artist: str, album: str, title: str) -> dict:
+    """Busca el audio oficial en YouTube usando yt-dlp."""
+    queries = []
+    if album:
+        queries.append(f"ytsearch5:{artist} {title} {album}")
+    queries.append(f"ytsearch5:{artist} {title}")
+
+    best_entry = None
+    best_score = -1e9
+
+    for query in queries:
+        proc = subprocess.run(
+            [sys.executable, "-m", "yt_dlp", "--js-runtimes", "node", "--flat-playlist", "--dump-json", query],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            continue
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            sc = score_youtube_candidate(entry, artist, title)
+            if sc > best_score:
+                best_score = sc
+                best_entry = entry
+        if best_entry and best_score >= 120:
+            break
+
+    if not best_entry:
+        raise RuntimeError(f"No se encontró audio en YouTube para '{artist} - {title}'.")
+
+    url = best_entry.get("webpage_url") or best_entry.get("url")
+    if url and not url.startswith("http"):
+        url = f"https://www.youtube.com/watch?v={url}"
+    best_entry["resolved_url"] = url
+    return best_entry
+
+
+def download_audio(url: str, output_mp3: Path, force: bool = False) -> Path:
+    """Descarga el audio en MP3 usando yt-dlp."""
+    output_mp3.parent.mkdir(parents=True, exist_ok=True)
+    if output_mp3.exists() and not force:
+        return output_mp3
+
+    template = str(output_mp3.with_suffix(".%(ext)s"))
+    base_cmd = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "--js-runtimes", "node",
+        "-f", "bestaudio/best",
+        "-x",
+        "--audio-format", "mp3",
+        "--audio-quality", "192K",
+        "--no-playlist",
+        "-o", template,
+    ]
+    attempts = [
+        base_cmd + [url],
+        base_cmd + ["--extractor-args", "youtube:player_client=tv,web_safari", url],
+        base_cmd + ["--extractor-args", "youtube:player_client=mweb,web", url],
+    ]
+    last_stderr = ""
+    for cmd in attempts:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode == 0 and output_mp3.exists():
+            return output_mp3
+        last_stderr = proc.stderr
+    raise RuntimeError(f"Error al descargar audio con yt-dlp:\n{last_stderr}")
+
+
+def probe_duration(audio_path: Path) -> float:
+    """Obtiene la duración exacta en segundos con ffprobe."""
+    proc = subprocess.run(
+        [
+            "ffprobe",
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(audio_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return float(proc.stdout.strip())
+
+
+def prepare_16k_mp3(source_mp3: Path, target_mp3: Path, force: bool = False) -> Path:
+    """Convierte a mono 16kHz ligero para enviar a Whisper."""
+    target_mp3.parent.mkdir(parents=True, exist_ok=True)
+    if target_mp3.exists() and not force:
+        return target_mp3
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-i", str(source_mp3),
+            "-ac", "1", "-ar", "16000", "-b:a", "64k",
+            str(target_mp3),
+        ],
+        check=True,
+    )
+    return target_mp3
+
+
+def slice_audio_window(source_16k: Path, start: float, end: float, out_mp3: Path) -> Path:
+    """Recorta una ventana de audio re-codificando para marcas de tiempo exactas desde 0."""
+    out_mp3.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-ss", f"{max(0.0, start):.3f}",
+            "-to", f"{max(start + 0.5, end):.3f}",
+            "-i", str(source_16k),
+            "-ac", "1", "-ar", "16000", "-b:a", "64k",
+            str(out_mp3),
+        ],
+        check=True,
+    )
+    return out_mp3
+
+
+def transcribe_audio_groq(
+    audio_path: Path,
+    api_key: str,
+    prompt: str = "",
+    language: str | None = "es",
+    temperature: str = "0",
+) -> dict:
+    """Transcribe un archivo de audio en Groq Whisper con marcas de tiempo por palabra."""
+    headers = {"Authorization": f"Bearer {api_key}"}
+    data: list[tuple[str, str]] = [
+        ("model", GROQ_MODEL),
+        ("response_format", "verbose_json"),
+        ("timestamp_granularities[]", "word"),
+        ("timestamp_granularities[]", "segment"),
+        ("temperature", temperature),
+    ]
+    if language:
+        data.append(("language", language))
+    if prompt:
+        data.append(("prompt", prompt[:780]))
+
+    last_err = ""
+    for attempt in range(5):
+        with audio_path.open("rb") as fh:
+            resp = requests.post(
+                GROQ_API_URL,
+                headers=headers,
+                data=data,
+                files={"file": (audio_path.name, fh, "audio/mpeg")},
+                timeout=120,
+            )
+        if resp.status_code == 200:
+            time.sleep(0.8)
+            return resp.json()
+        last_err = f"HTTP {resp.status_code}: {resp.text[:300]}"
+        if resp.status_code in (429, 500, 502, 503, 504) and attempt < 4:
+            retry_after_raw = resp.headers.get("Retry-After")
+            try:
+                retry_after = float(retry_after_raw) if retry_after_raw else 0.0
+            except ValueError:
+                retry_after = 0.0
+            wait_s = max(retry_after, 4.0 * (attempt + 1))
+            print(f"  Groq {resp.status_code}, reintentando en {wait_s:.1f}s...")
+            time.sleep(wait_s)
+            continue
+        break
+    raise RuntimeError(f"Error en Groq Whisper: {last_err}")
+
+
+def filter_whisper_bursts(words: list[dict]) -> list[dict]:
+    """Filtra ráfagas colapsadas de Whisper (~0.02s/palabra) y ecos fuera de orden."""
+    if not words:
+        return []
+
+    n = len(words)
+    drop = [False] * n
+
+    i = 0
+    while i < n:
+        j = i
+        while j < n and (words[j]["end"] - words[j]["start"]) <= 0.045:
+            j += 1
+        if j - i >= 3:
+            for k in range(i, j):
+                drop[k] = True
+        i = max(j, i + 1)
+
+    for idx in range(n - 4):
+        if (words[idx + 4]["end"] - words[idx]["start"]) <= 0.30:
+            for k in range(idx, idx + 5):
+                drop[k] = True
+
+    filtered: list[dict] = []
+    max_start = -1.0
+    for idx, w in enumerate(words):
+        if drop[idx]:
+            continue
+        dur = w["end"] - w["start"]
+        if max_start >= 0.0:
+            if w["start"] < max_start - 0.80:
+                continue
+            if w["start"] < max_start - 0.30 and dur <= 0.12:
+                continue
+        w_clean = dict(w)
+        if dur > 3.5:
+            w_clean["start"] = round(max(w_clean["start"], w_clean["end"] - 1.5), 3)
+        max_start = max(max_start, w_clean["start"])
+        filtered.append(w_clean)
+
+    return filtered
+
+
+def extract_words(whisper_json: dict, offset: float = 0.0) -> list[dict]:
+    """Extrae la lista ordenada de palabras filtrando ráfagas colapsadas."""
+    raw_words = whisper_json.get("words") or []
+    words: list[dict] = []
+    if raw_words:
+        for w in raw_words:
+            txt = (w.get("word") or "").strip()
+            if not txt:
+                continue
+            start = float(w.get("start", 0.0)) + offset
+            end = float(w.get("end", start)) + offset
+            words.append({"word": txt, "start": start, "end": max(start, end)})
+        return filter_whisper_bursts(words)
+
+    for seg in whisper_json.get("segments") or []:
+        seg_text = (seg.get("text") or "").strip()
+        parts = seg_text.split()
+        if not parts:
+            continue
+        s_start = float(seg.get("start", 0.0)) + offset
+        s_end = max(s_start + 0.1, float(seg.get("end", s_start)) + offset)
+        step = (s_end - s_start) / len(parts)
+        for idx, tok in enumerate(parts):
+            w_start = s_start + idx * step
+            words.append({"word": tok, "start": w_start, "end": w_start + step})
+    return filter_whisper_bursts(words)
+
+
+def align_lines_to_words(
+    lines: list[dict],
+    words: list[dict],
+    line_indices: list[int] | None = None,
+) -> dict[int, dict]:
+    """Alinea versos ordenados con palabras de Whisper mediante programación dinámica monótona."""
+    if line_indices is None:
+        line_indices = list(range(len(lines)))
+
+    lyric_tokens: list[tuple[int, int, bool, str]] = []
+    line_token_counts: dict[int, tuple[int, int]] = {}
+    for l_idx in line_indices:
+        toks = tokenize_lyric_line(lines[l_idx]["text"])
+        main_count = sum(1 for _, is_adlib in toks if not is_adlib)
+        line_token_counts[l_idx] = (len(toks), main_count)
+        for pos, (tok, is_adlib) in enumerate(toks):
+            lyric_tokens.append((l_idx, pos, is_adlib, tok))
+
+    n = len(lyric_tokens)
+    m = len(words)
+    if n == 0 or m == 0:
+        return {
+            l_idx: {"start": None, "end": None, "confidence": 0.0, "opening_matched": False, "matched_text": ""}
+            for l_idx in line_indices
+        }
+
+    dp = [[0.0] * (m + 1) for _ in range(n + 1)]
+    back = [[0] * (m + 1) for _ in range(n + 1)]
+
+    for i in range(1, n + 1):
+        skip_cost = -0.10 if lyric_tokens[i - 1][2] else -0.34
+        dp[i][0] = dp[i - 1][0] + skip_cost
+        back[i][0] = 2
+
+    for i in range(1, n + 1):
+        l_idx, _, is_adlib, l_tok = lyric_tokens[i - 1]
+        skip_l_cost = -0.10 if is_adlib else -0.34
+        row_prev = dp[i - 1]
+        row_curr = dp[i]
+        row_back = back[i]
+        for j in range(1, m + 1):
+            w_tok = words[j - 1]["word"]
+            sim = token_similarity(l_tok, w_tok)
+            if sim >= 0.60:
+                match_score = row_prev[j - 1] + (2.3 * sim - 0.55)
+            else:
+                match_score = row_prev[j - 1] - 1.6
+
+            del_l_score = row_prev[j] + skip_l_cost
+            skip_w_score = row_curr[j - 1] - 0.14
+
+            if match_score >= del_l_score and match_score >= skip_w_score:
+                row_curr[j] = match_score
+                row_back[j] = 1
+            elif del_l_score >= skip_w_score:
+                row_curr[j] = del_l_score
+                row_back[j] = 2
+            else:
+                row_curr[j] = skip_w_score
+                row_back[j] = 3
+
+    best_j = max(range(m + 1), key=lambda j: dp[n][j])
+    i, j = n, best_j
+    matches_by_line: dict[int, list[tuple[int, bool, int, float]]] = {l_idx: [] for l_idx in line_indices}
+
+    while i > 0 and j > 0:
+        move = back[i][j]
+        if move == 1:
+            l_idx, pos, is_adlib, l_tok = lyric_tokens[i - 1]
+            sim = token_similarity(l_tok, words[j - 1]["word"])
+            if sim >= 0.60:
+                matches_by_line[l_idx].append((pos, is_adlib, j - 1, sim))
+            i -= 1
+            j -= 1
+        elif move == 2:
+            i -= 1
+        else:
+            j -= 1
+
+    results: dict[int, dict] = {}
+    for l_idx in line_indices:
+        matches = sorted(matches_by_line[l_idx], key=lambda x: x[0])
+        total_toks, main_toks = line_token_counts[l_idx]
+        if not matches:
+            results[l_idx] = {
+                "start": None,
+                "end": None,
+                "confidence": 0.0,
+                "opening_matched": False,
+                "matched_text": "",
+            }
+            continue
+
+        main_matches = [mt for mt in matches if not mt[1]]
+        anchor_matches = main_matches if main_matches else matches
+
+        matched_chars = sum(len(words[mt[2]]["word"]) for mt in anchor_matches)
+        if main_toks >= 4 and (len(anchor_matches) <= 1 or matched_chars <= 6):
+            results[l_idx] = {
+                "start": None,
+                "end": None,
+                "confidence": 0.0,
+                "opening_matched": False,
+                "matched_text": "",
+            }
+            continue
+
+        first_pos, _, first_w_idx, _ = anchor_matches[0]
+        _, _, last_w_idx, _ = matches[-1]
+
+        first_w_start = words[first_w_idx]["start"]
+        last_w_end = words[last_w_idx]["end"]
+
+        if len(anchor_matches) >= 3 and (last_w_end - first_w_start) < 0.07 * len(anchor_matches):
+            results[l_idx] = {
+                "start": None,
+                "end": None,
+                "confidence": 0.0,
+                "opening_matched": False,
+                "matched_text": "",
+            }
+            continue
+
+        if main_matches:
+            toks_list = tokenize_lyric_line(lines[l_idx]["text"])
+            missed_opening = sum(1 for p, (_, adl) in enumerate(toks_list[:first_pos]) if not adl)
+        else:
+            missed_opening = first_pos
+
+        opening_matched = missed_opening == 0
+        back_shift = min(1.5, missed_opening * 0.24)
+        est_start = max(0.0, first_w_start - back_shift)
+
+        if main_toks > 0:
+            ratio = len(main_matches) / main_toks
+        else:
+            ratio = len(matches) / max(1, total_toks)
+        avg_sim = sum(mt[3] for mt in anchor_matches) / len(anchor_matches)
+        conf = min(1.0, 0.65 * ratio * avg_sim + (0.35 if opening_matched else 0.10))
+
+        snippet = " ".join(words[mt[2]]["word"] for mt in matches[:6])
+        results[l_idx] = {
+            "start": round(est_start, 3),
+            "end": round(max(est_start + 0.2, last_w_end), 3),
+            "confidence": round(conf, 3),
+            "opening_matched": opening_matched,
+            "matched_text": snippet,
+        }
+
+    return results
+
+
+def is_mostly_english(lines: list[dict], indices: list[int]) -> bool:
+    """Detecta si un bloque de versos está mayormente en inglés."""
+    tokens = []
+    for idx in indices:
+        for tok, _ in tokenize_lyric_line(lines[idx]["text"]):
+            tokens.append(strip_accents(tok.lower()))
+    if not tokens:
+        return False
+    hits = sum(1 for t in tokens if t in ENGLISH_MARKERS)
+    return hits >= max(2, len(tokens) // 3)
+
+
+def detect_whisper_language(lines: list[dict], indices: list[int]) -> str | None:
+    """Detecta el idioma dominante para sugerirlo a Whisper ('es', 'en' o None para auto)."""
+    if not indices:
+        return None
+
+    raw_text = " ".join(lines[idx]["text"] for idx in indices)
+    tokens = [
+        strip_accents(tok.lower())
+        for idx in indices
+        for tok, _ in tokenize_lyric_line(lines[idx]["text"])
+    ]
+    if not tokens:
+        return None
+
+    es_chars = sum(1 for ch in raw_text.lower() if ch in "áéíóúñ¿¡")
+    es_hits = sum(1 for t in tokens if t in SPANISH_MARKERS)
+    en_hits = sum(1 for t in tokens if t in ENGLISH_MARKERS)
+
+    if es_chars >= 2 or es_hits > en_hits and es_hits >= max(2, len(tokens) // 6):
+        return "es"
+    if en_hits > es_hits and en_hits >= max(2, len(tokens) // 4):
+        return "en"
+    return None
+
+
+def refine_low_confidence_windows(
+    lines: list[dict],
+    alignments: dict[int, dict],
+    source_16k: Path,
+    duration: float,
+    api_key: str,
+    sync_cache_dir: Path,
+    slug: str,
+    track_num: int,
+    force_transcribe: bool = False,
+) -> tuple[dict[int, dict], dict[int, int]]:
+    """Pasada 2: re-transcribe ventanas focalizadas (<=18s) para versos con baja confianza o desfase."""
+    n = len(lines)
+    pass_used = {i: 1 for i in range(n)}
+
+    for round_idx in range(2):
+        flagged = set()
+        bunched_set = set()
+        for i in range(n):
+            al = alignments[i]
+            prev_start = alignments[i - 1]["start"] if i > 0 else 0.0
+            gap_large = (
+                al["start"] is not None
+                and prev_start is not None
+                and (al["start"] - prev_start) > 10.0
+            )
+            bunched = (
+                i < n - 1
+                and al["start"] is not None
+                and alignments[i + 1]["start"] is not None
+                and len(tokenize_lyric_line(lines[i]["text"])) >= 4
+                and (alignments[i + 1]["start"] - al["start"]) < 1.0
+            )
+            stale_order = (
+                i > 0
+                and al["start"] is not None
+                and alignments[i - 1]["start"] is not None
+                and al["start"] < alignments[i - 1]["start"] + (0.6 if len(tokenize_lyric_line(lines[i - 1]["text"])) >= 4 else 0.25)
+            )
+            if bunched or stale_order:
+                bunched_set.add(i)
+            if round_idx == 0:
+                if al["start"] is None or al["confidence"] < 0.60 or not al["opening_matched"] or gap_large or bunched or stale_order:
+                    flagged.add(i)
+            elif bunched or stale_order:
+                flagged.add(i)
+
+        if not flagged:
+            break
+
+        sorted_flagged = sorted(flagged)
+        windows: list[list[int]] = []
+        for idx in sorted_flagged:
+            if not windows or idx - windows[-1][-1] > 2:
+                windows.append([idx])
+            else:
+                windows[-1].append(idx)
+
+        changed_any = False
+        for w_num, group in enumerate(windows, start=1):
+            g_start = group[0]
+            g_end = group[-1]
+
+            win_start = 0.0
+            for left in range(g_start - 1, -1, -1):
+                if (
+                    left not in bunched_set
+                    and alignments[left]["end"] is not None
+                    and alignments[left]["confidence"] >= 0.60
+                ):
+                    win_start = max(0.0, alignments[left]["end"] - 1.8)
+                    break
+
+            win_end = duration
+            for right in range(g_end + 1, n):
+                if (
+                    right not in bunched_set
+                    and alignments[right]["start"] is not None
+                    and alignments[right]["confidence"] >= 0.60
+                    and alignments[right]["start"] > win_start + 1.5
+                ):
+                    win_end = min(duration, alignments[right]["start"] + 2.2)
+                    break
+
+            if win_end - win_start < 1.5 or (win_end - win_start) > duration * 0.85:
+                continue
+
+            ctx_indices = list(range(max(0, g_start - 1), min(n, g_end + 3)))
+            target_indices = list(range(g_start, g_end + 1))
+            lang = detect_whisper_language(lines, target_indices)
+
+            sub_windows: list[tuple[float, float]] = []
+            if (win_end - win_start) <= 20.0:
+                sub_windows.append((win_start, win_end))
+            else:
+                cur = win_start
+                while cur < win_end:
+                    sub_end = min(win_end, cur + 18.0)
+                    sub_windows.append((cur, sub_end))
+                    if sub_end >= win_end:
+                        break
+                    cur += 14.0
+
+            merged_words: list[dict] = []
+            prev_sub_end: float | None = None
+            round_tag = "" if round_idx == 0 else f"r{round_idx + 1}-"
+            for sub_idx, (sub_s, sub_e) in enumerate(sub_windows, start=1):
+                suffix = "" if len(sub_windows) == 1 else f"s{sub_idx}"
+                win_mp3 = sync_cache_dir / f"{track_num:02d}-{slug}-{round_tag}win{w_num}{suffix}.mp3"
+                win_json_path = sync_cache_dir / f"{track_num:02d}-{slug}-{round_tag}win{w_num}{suffix}.json"
+
+                if win_json_path.exists() and not force_transcribe:
+                    win_resp = json.loads(win_json_path.read_text(encoding="utf-8"))
+                else:
+                    slice_audio_window(source_16k, sub_s, sub_e, win_mp3)
+                    win_resp = transcribe_audio_groq(win_mp3, api_key, prompt="", language=lang, temperature="0")
+                    if (sub_e - sub_s) >= 3.0 and len(extract_words(win_resp)) < 4:
+                        win_resp_t = transcribe_audio_groq(win_mp3, api_key, prompt="", language=lang, temperature="0.2")
+                        if len(extract_words(win_resp_t)) > len(extract_words(win_resp)):
+                            win_resp = win_resp_t
+                    win_json_path.write_text(json.dumps(win_resp, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                sub_words = extract_words(win_resp, offset=sub_s)
+                if prev_sub_end is None:
+                    merged_words.extend(sub_words)
+                else:
+                    cut = (prev_sub_end + sub_s) / 2.0
+                    merged_words = [w for w in merged_words if w["start"] < cut]
+                    merged_words.extend(w for w in sub_words if w["start"] >= cut)
+                prev_sub_end = sub_e
+
+            merged_words = filter_whisper_bursts(merged_words)
+            win_align = align_lines_to_words(lines, merged_words, line_indices=ctx_indices)
+
+            for idx in ctx_indices:
+                cand = win_align.get(idx)
+                curr = alignments[idx]
+                if not cand or cand["start"] is None:
+                    continue
+                is_target = idx in target_indices
+                prev_ok_start = alignments[idx - 1]["start"] if idx > 0 else None
+                stale_here = (
+                    prev_ok_start is not None
+                    and curr["start"] is not None
+                    and curr["start"] < prev_ok_start + 0.45
+                    and cand["start"] >= prev_ok_start + 0.40
+                )
+                if not is_target and not stale_here:
+                    continue
+                was_bunched = idx in bunched_set
+                improved = (
+                    curr["start"] is None
+                    or stale_here
+                    or (was_bunched and cand["confidence"] >= 0.55)
+                    or cand["confidence"] > curr["confidence"] + 0.05
+                    or (not curr["opening_matched"] and cand["opening_matched"] and cand["confidence"] >= curr["confidence"] - 0.05)
+                )
+                if improved:
+                    alignments[idx] = cand
+                    pass_used[idx] = 2
+                    changed_any = True
+
+        if not changed_any:
+            break
+
+    return alignments, pass_used
+
+
+def finalize_timestamps(
+    lines: list[dict],
+    alignments: dict[int, dict],
+    pass_used: dict[int, int],
+    duration: float,
+) -> list[dict]:
+    """Interpola huecos sin ancla y garantiza marcas de tiempo estrictamente monótonas."""
+    n = len(lines)
+    if n == 0:
+        return []
+
+    anchored = [i for i in range(n) if alignments[i]["start"] is not None]
+
+    i = 0
+    while i < n:
+        if alignments[i]["start"] is not None:
+            i += 1
+            continue
+
+        run_start = i
+        while i < n and alignments[i]["start"] is None:
+            i += 1
+        run_end = i - 1
+
+        prev_anchor = max((a for a in anchored if a < run_start), default=None)
+        next_anchor = min((a for a in anchored if a > run_end), default=None)
+        run_len = run_end - run_start + 1
+
+        if prev_anchor is None and next_anchor is not None:
+            t1 = alignments[next_anchor]["start"]
+            t0 = max(0.3, t1 - run_len * min(3.2, t1 / max(1, run_len + 0.5)))
+        elif prev_anchor is not None and next_anchor is not None:
+            t0 = alignments[prev_anchor]["end"] or alignments[prev_anchor]["start"]
+            t1 = alignments[next_anchor]["start"]
+            if t1 <= t0 + 0.3:
+                t1 = t0 + run_len * 0.6
+        elif prev_anchor is not None:
+            raw_end = alignments[prev_anchor]["end"] or alignments[prev_anchor]["start"]
+            raw_start = alignments[prev_anchor]["start"]
+            if raw_end >= duration - 0.8 and (duration - raw_start) > 2.5 * (run_len + 1):
+                t0 = min(raw_end, raw_start + 3.2)
+            else:
+                t0 = min(raw_end, max(0.0, duration - 0.8 * run_len))
+            t1 = min(duration - 0.4, max(t0 + run_len * 0.8, t0 + run_len * 2.8))
+        else:
+            t0 = 0.0
+            t1 = duration
+
+        weights = [max(2, len(tokenize_lyric_line(lines[k]["text"]))) for k in range(run_start, run_end + 1)]
+        total_w = sum(weights)
+        span = max(0.4 * run_len, t1 - t0)
+        cursor = t0
+        for idx_in_run, k in enumerate(range(run_start, run_end + 1)):
+            dur_k = span * (weights[idx_in_run] / total_w)
+            alignments[k]["start"] = round(max(0.0, cursor), 3)
+            alignments[k]["end"] = round(min(duration, cursor + max(0.3, dur_k * 0.9)), 3)
+            alignments[k]["matched_text"] = "(interpolado)"
+            cursor += dur_k
+
+    prev_start = -0.2
+    prev_end = 0.0
+    out: list[dict] = []
+    for i, orig in enumerate(lines):
+        al = alignments[i]
+        start = max(0.0, float(al["start"]))
+        if (
+            not al.get("opening_matched")
+            and al.get("matched_text") != "(interpolado)"
+            and i > 0
+            and alignments[i - 1]["confidence"] >= 0.60
+        ):
+            start = max(start, prev_end - 0.05)
+        if start < prev_start + 0.15:
+            start = prev_start + 0.15
+        start = min(start, max(0.0, duration - 0.25))
+
+        end = max(start + 0.2, float(al["end"] or (start + 1.5)))
+        end = min(end, duration)
+        prev_start = start
+        prev_end = end
+
+        out.append(
+            {
+                "text": orig["text"],
+                "section": orig.get("section"),
+                "sectionStart": bool(orig.get("sectionStart")),
+                "start": round(start, 3),
+                "end": round(end, 3),
+                "confidence": al["confidence"],
+                "_pass": pass_used[i],
+                "_match": al["matched_text"],
+            }
+        )
+
+    for i in range(len(out) - 2, -1, -1):
+        if out[i]["start"] >= out[i + 1]["start"]:
+            out[i]["start"] = round(max(0.0, out[i + 1]["start"] - 0.2), 3)
+            out[i]["end"] = round(max(out[i]["start"] + 0.15, min(out[i]["end"], out[i + 1]["start"])), 3)
+    return out
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    tmp_path = path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _is_track_synced(track: dict) -> bool:
+    return bool(
+        track.get("audio")
+        and any(isinstance(line.get("start"), (int, float)) for line in track.get("lines", []))
+    )
+
+
+def sync_item_track(
+    item_id: str,
+    track_number: int,
+    explicit_url: str | None = None,
+    force_download: bool = False,
+    force_transcribe: bool = False,
+    progress_cb: ProgressCallback | None = None,
+    step_idx: int = 1,
+    step_total: int = 1,
+) -> dict:
+    """Descarga audio y sincroniza versos de una pista concreta de un ítem."""
+    item_dir = ITEMS_DIR / item_id
+    meta_path = item_dir / "meta.json"
+    if not meta_path.exists():
+        raise FileNotFoundError(f"No existe el ítem '{item_id}' en la biblioteca.")
+
+    item_data = json.loads(meta_path.read_text(encoding="utf-8"))
+    tracks = item_data.get("tracks", [])
+    track = next((t for t in tracks if t.get("number") == track_number), None)
+    if not track:
+        raise ValueError(f"No existe la pista {track_number} en '{item_id}'.")
+
+    artist = item_data.get("artist", "")
+    album_title = item_data.get("title", "") if item_data.get("type") == "album" else ""
+    title = track["title"]
+    slug = sanitize_name(title) or f"track-{track_number}"
+
+    api_key = load_groq_api_key()
+    audio_dir = item_dir / "audio"
+    sync_cache_dir = item_dir / "sync_cache"
+    mp3_path = audio_dir / f"{track_number:02d}-{slug}.mp3"
+
+    if progress_cb:
+        progress_cb("syncing", f"{step_idx}/{step_total} · Descargando audio: {title}", step_idx, step_total)
+
+    yt_title = "(caché)"
+    yt_channel = "(caché)"
+    if mp3_path.exists() and not force_download and not explicit_url:
+        print(f"Audio en caché: {mp3_path.name}")
+    else:
+        if explicit_url:
+            url = explicit_url
+            yt_title = url
+            yt_channel = "URL explícita"
+            print(f"Descargando desde URL indicada: {url}")
+        else:
+            cand = search_youtube_url(artist, album_title, title)
+            url = cand["resolved_url"]
+            yt_title = cand.get("title") or title
+            yt_channel = cand.get("channel") or cand.get("uploader") or "?"
+            print(
+                f"Audio seleccionado: {yt_title} | canal: {yt_channel} "
+                f"| duración: {cand.get('duration')}s | {url}"
+            )
+        download_audio(url, mp3_path, force=force_download)
+
+    duration = probe_duration(mp3_path)
+    print(f"Duración exacta: {format_ts(duration)} ({duration:.2f}s)")
+
+    if progress_cb:
+        progress_cb("syncing", f"{step_idx}/{step_total} · Sincronizando letra: {title}", step_idx, step_total)
+
+    mp3_16k = sync_cache_dir / f"{track_number:02d}-{slug}-16k.mp3"
+    prepare_16k_mp3(mp3_path, mp3_16k, force=force_download)
+
+    pass1_json_path = sync_cache_dir / f"{track_number:02d}-{slug}-pass1.json"
+    if pass1_json_path.exists() and not force_transcribe:
+        pass1_resp = json.loads(pass1_json_path.read_text(encoding="utf-8"))
+        print("Pasada 1 cargada de caché.")
+    else:
+        print("Ejecutando Pasada 1 con Groq whisper-large-v3...")
+        lang_p1 = detect_whisper_language(track["lines"], list(range(len(track["lines"]))))
+        pass1_resp = transcribe_audio_groq(mp3_16k, api_key, prompt="", language=lang_p1)
+        words_try = extract_words(pass1_resp)
+        if duration > 45.0 and len(words_try) < max(8, len(track["lines"])):
+            print(f"Pasada 1 devolvió pocas palabras ({len(words_try)}); reintentando sin idioma forzado...")
+            pass1_alt = transcribe_audio_groq(mp3_16k, api_key, prompt="", language=None)
+            if len(extract_words(pass1_alt)) > len(words_try):
+                pass1_resp = pass1_alt
+        sync_cache_dir.mkdir(parents=True, exist_ok=True)
+        pass1_json_path.write_text(json.dumps(pass1_resp, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    words_p1 = extract_words(pass1_resp)
+    print(f"Pasada 1: {len(words_p1)} palabras transcritas.")
+
+    alignments = align_lines_to_words(track["lines"], words_p1)
+    alignments, pass_used = refine_low_confidence_windows(
+        track["lines"],
+        alignments,
+        mp3_16k,
+        duration,
+        api_key,
+        sync_cache_dir,
+        slug,
+        track_number,
+        force_transcribe=force_transcribe,
+    )
+
+    calibrated = finalize_timestamps(track["lines"], alignments, pass_used, duration)
+
+    print("\n" + "=" * 96)
+    print(f"CALIBRACIÓN {track_number:02d}. {title} ({len(calibrated)} versos)")
+    print("=" * 96)
+    print(f"{'#':>2} | {'Inicio':>8} | {'Fin':>8} | {'Conf':>4} | {'P':>1} | {'Letra':<36} | Match Whisper")
+    print("-" * 96)
+    for idx, item in enumerate(calibrated, start=1):
+        lyric_short = (item["text"][:33] + "...") if len(item["text"]) > 36 else item["text"]
+        match_short = (item["_match"][:24] + "...") if len(item["_match"]) > 27 else item["_match"]
+        print(
+            f"{idx:2d} | {format_ts(item['start']):>8} | {format_ts(item['end']):>8} | "
+            f"{item['confidence']:.2f} | {item['_pass']} | {lyric_short:<36} | {match_short}"
+        )
+
+    track["audio"] = f"audio/{track_number:02d}-{slug}.mp3"
+    track["duration"] = round(duration, 3)
+    track["lines"] = [
+        {
+            "text": item["text"],
+            "section": item["section"],
+            "sectionStart": item["sectionStart"],
+            "start": item["start"],
+            "end": item["end"],
+            "confidence": item["confidence"],
+        }
+        for item in calibrated
+    ]
+    _atomic_write_json(meta_path, item_data)
+    print(f"\nGuardado en {meta_path}")
+
+    total_lines = len(calibrated)
+    anchored_lines = sum(1 for item in calibrated if item["_match"] != "(interpolado)")
+    pass2_rescued = sum(1 for item in calibrated if item["_pass"] == 2)
+    avg_conf = (sum(item["confidence"] for item in calibrated) / total_lines) if total_lines else 0.0
+    anomalies = 0
+    for i in range(total_lines - 1):
+        dt = calibrated[i + 1]["start"] - calibrated[i]["start"]
+        wc = len(calibrated[i]["text"].split())
+        if (wc >= 4 and dt < 0.9) or (wc >= 2 and dt < 0.4):
+            anomalies += 1
+    return {
+        "number": track_number,
+        "title": title,
+        "yt_title": yt_title,
+        "channel": yt_channel,
+        "duration": duration,
+        "total_lines": total_lines,
+        "anchored_lines": anchored_lines,
+        "pass2_rescued": pass2_rescued,
+        "avg_conf": avg_conf,
+        "anomalies": anomalies,
+    }
+
+
+def sync_item_all(
+    item_id: str,
+    start_track: int = 1,
+    only_unsynced: bool = False,
+    force_download: bool = False,
+    force_transcribe: bool = False,
+    progress_cb: ProgressCallback | None = None,
+) -> list[dict]:
+    """Sincroniza todas las pistas (o solo las pendientes) de un ítem."""
+    meta_path = ITEMS_DIR / item_id / "meta.json"
+    if not meta_path.exists():
+        raise FileNotFoundError(f"No existe el ítem '{item_id}' en la biblioteca.")
+
+    item_data = json.loads(meta_path.read_text(encoding="utf-8"))
+    target_tracks = [
+        t for t in item_data.get("tracks", [])
+        if t.get("number", 0) >= start_track
+        and (not only_unsynced or not _is_track_synced(t))
+        and len(t.get("lines", [])) > 0
+    ]
+
+    summary: list[dict] = []
+    total = len(target_tracks)
+    for idx, t in enumerate(target_tracks, start=1):
+        num = t["number"]
+        print(f"\n>>> Sincronizando pista {num:02d} ({idx}/{total})...")
+        stats = sync_item_track(
+            item_id=item_id,
+            track_number=num,
+            force_download=force_download,
+            force_transcribe=force_transcribe,
+            progress_cb=progress_cb,
+            step_idx=idx,
+            step_total=total,
+        )
+        summary.append(stats)
+
+    return summary
