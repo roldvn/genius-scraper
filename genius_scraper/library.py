@@ -12,6 +12,7 @@ from genius_scraper.client import (
     search_genius,
     try_urls_with_match,
 )
+from genius_scraper.covers import resolve_best_cover_url
 from genius_scraper.parser import (
     parse_album_page,
     parse_html_to_lyrics,
@@ -235,6 +236,34 @@ def _resolve_album_page(url: str | None, artist: str | None, title: str | None) 
     raise ValueError(f"No se encontró el álbum en Genius para '{query}'.")
 
 
+def _download_best_cover(
+    artist: str,
+    title: str,
+    kind: str,
+    genius_cover_url: str | None,
+    item_dir: Path,
+    existing_cover: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Resuelve y descarga la carátula en máxima calidad (Spotify/Deezer -> Genius)."""
+    preferred_url = resolve_best_cover_url(
+        artist,
+        title,
+        kind=kind,
+        genius_cover_url=genius_cover_url,
+    )
+    if preferred_url:
+        filename = download_image(preferred_url, item_dir, stem="cover")
+        if filename:
+            return filename, preferred_url
+
+    if genius_cover_url and genius_cover_url != preferred_url:
+        filename = download_image(genius_cover_url, item_dir, stem="cover")
+        if filename:
+            return filename, genius_cover_url
+
+    return existing_cover, preferred_url or genius_cover_url
+
+
 def add_album(
     url: str | None = None,
     artist: str | None = None,
@@ -252,7 +281,7 @@ def add_album(
     final_artist = (parsed.get("artist") or (hit or {}).get("artist") or artist or "Desconocido").strip()
     final_title = (parsed.get("title") or (hit or {}).get("title") or title or "Álbum").strip()
     year = parsed.get("year") or (hit or {}).get("year")
-    cover_url = parsed.get("coverUrl") or (hit or {}).get("coverUrl")
+    genius_cover_url = parsed.get("coverUrl") or (hit or {}).get("coverUrl")
     raw_tracks = parsed.get("tracks") or []
 
     if not raw_tracks:
@@ -265,9 +294,14 @@ def add_album(
     if progress_cb:
         progress_cb("cover", f"Descargando portada de {final_title}...", 0, len(raw_tracks))
 
-    cover_filename = download_image(cover_url, item_dir, stem="cover") if cover_url else None
-    if not cover_filename and existing:
-        cover_filename = existing.get("cover")
+    cover_filename, cover_url = _download_best_cover(
+        final_artist,
+        final_title,
+        "album",
+        genius_cover_url,
+        item_dir,
+        existing_cover=existing.get("cover") if existing else None,
+    )
 
     existing_by_num = {t.get("number"): t for t in (existing or {}).get("tracks", [])}
 
@@ -367,7 +401,7 @@ def add_song(
     final_artist = (parsed.get("artist") or (hit or {}).get("artist") or artist or "Desconocido").strip()
     final_title = (parsed.get("title") or (hit or {}).get("title") or title or "Canción").strip()
     year = parsed.get("year") or (hit or {}).get("year")
-    cover_url = parsed.get("coverUrl") or (hit or {}).get("coverUrl")
+    genius_cover_url = parsed.get("coverUrl") or (hit or {}).get("coverUrl")
     lines = parsed.get("lines") or []
 
     if not lines:
@@ -380,9 +414,14 @@ def add_song(
     if progress_cb:
         progress_cb("cover", f"Descargando portada de {final_title}...", 1, 1)
 
-    cover_filename = download_image(cover_url, item_dir, stem="cover") if cover_url else None
-    if not cover_filename and existing:
-        cover_filename = existing.get("cover")
+    cover_filename, cover_url = _download_best_cover(
+        final_artist,
+        final_title,
+        "song",
+        genius_cover_url,
+        item_dir,
+        existing_cover=existing.get("cover") if existing else None,
+    )
 
     item = {
         "id": item_id,

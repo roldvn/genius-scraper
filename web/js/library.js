@@ -1,3 +1,4 @@
+import { icon } from "./icons.js";
 import { appState, createCoverElement, navigateToItem } from "./state.js";
 
 function createJobRow(job) {
@@ -27,7 +28,7 @@ function createJobRow(job) {
     const openBtn = document.createElement("button");
     openBtn.type = "button";
     openBtn.className = "job-link";
-    openBtn.textContent = "Abrir →";
+    openBtn.textContent = "Abrir";
     openBtn.addEventListener("click", () => navigateToItem(job.itemId));
     actions.appendChild(openBtn);
   }
@@ -48,7 +49,7 @@ export function mountLibrary(container, callbacks) {
   titleGroup.className = "library-title-group";
   const kicker = document.createElement("span");
   kicker.className = "library-kicker";
-  kicker.textContent = "Fonoteca · Letras & Audio";
+  kicker.textContent = "Fonoteca · Letras y Audio";
   const h1 = document.createElement("h1");
   h1.className = "library-title";
   h1.textContent = "Biblioteca";
@@ -58,11 +59,17 @@ export function mountLibrary(container, callbacks) {
   const controls = document.createElement("div");
   controls.className = "library-controls";
 
+  const searchPill = document.createElement("div");
+  searchPill.className = "search-pill";
+  const searchIcon = icon("search", 15);
+  searchIcon.classList.add("search-pill-icon");
   const searchInput = document.createElement("input");
   searchInput.type = "search";
   searchInput.className = "library-search";
   searchInput.placeholder = "Filtrar artista o título...";
   searchInput.value = appState.searchQuery;
+  searchPill.appendChild(searchIcon);
+  searchPill.appendChild(searchInput);
 
   const pills = document.createElement("div");
   pills.className = "filter-pills";
@@ -89,10 +96,11 @@ export function mountLibrary(container, callbacks) {
   const addBtn = document.createElement("button");
   addBtn.type = "button";
   addBtn.className = "primary-btn";
-  addBtn.textContent = "+ Añadir";
+  addBtn.appendChild(icon("plus", 16));
+  addBtn.appendChild(document.createTextNode("Añadir"));
   addBtn.addEventListener("click", () => onOpenAddModal());
 
-  controls.appendChild(searchInput);
+  controls.appendChild(searchPill);
   controls.appendChild(pills);
   controls.appendChild(addBtn);
 
@@ -106,7 +114,7 @@ export function mountLibrary(container, callbacks) {
   metaRow.className = "library-meta-row";
   const countLabel = document.createElement("span");
   const hintLabel = document.createElement("span");
-  hintLabel.textContent = "Genius + Whisper Sync";
+  hintLabel.textContent = "Genius · Portadas Streaming · Whisper Sync";
   metaRow.appendChild(countLabel);
   metaRow.appendChild(hintLabel);
 
@@ -174,7 +182,8 @@ export function mountLibrary(container, callbacks) {
       const cta = document.createElement("button");
       cta.type = "button";
       cta.className = "primary-btn";
-      cta.textContent = "+ Añadir desde Genius";
+      cta.appendChild(icon("plus", 16));
+      cta.appendChild(document.createTextNode("Añadir desde Genius"));
       cta.addEventListener("click", () => onOpenAddModal());
       empty.appendChild(h2);
       empty.appendChild(p);
@@ -190,6 +199,9 @@ export function mountLibrary(container, callbacks) {
       const card = document.createElement("article");
       card.className = "media-card";
 
+      const coverFrame = document.createElement("div");
+      coverFrame.className = "media-cover-frame";
+
       const coverWrap = document.createElement("div");
       coverWrap.className = "media-cover-wrap";
       const coverNode = createCoverElement(item);
@@ -201,7 +213,7 @@ export function mountLibrary(container, callbacks) {
       const typeBadge = document.createElement("span");
       typeBadge.className = "media-badge media-badge--type";
       typeBadge.textContent =
-        item.type === "album" ? `ÁLBUM · ${item.trackCount}` : "CANCIÓN";
+        item.type === "album" ? `Álbum · ${item.trackCount}` : "Canción";
       coverWrap.appendChild(typeBadge);
 
       const syncBadge = document.createElement("span");
@@ -219,10 +231,11 @@ export function mountLibrary(container, callbacks) {
 
       const playFab = document.createElement("span");
       playFab.className = "media-play-fab";
-      playFab.textContent = "▶";
+      playFab.appendChild(icon("playFilled", 16));
       coverWrap.appendChild(playFab);
 
       coverWrap.addEventListener("click", () => navigateToItem(item.id));
+      coverFrame.appendChild(coverWrap);
 
       const body = document.createElement("div");
       body.className = "media-body";
@@ -249,7 +262,8 @@ export function mountLibrary(container, callbacks) {
       const openBtn = document.createElement("button");
       openBtn.type = "button";
       openBtn.className = "card-action-btn is-accent";
-      openBtn.textContent = "Abrir";
+      openBtn.appendChild(icon("play", 13));
+      openBtn.appendChild(document.createTextNode("Abrir"));
       openBtn.addEventListener("click", () => navigateToItem(item.id));
       actions.appendChild(openBtn);
 
@@ -257,7 +271,8 @@ export function mountLibrary(container, callbacks) {
         const syncBtn = document.createElement("button");
         syncBtn.type = "button";
         syncBtn.className = "card-action-btn";
-        syncBtn.textContent = "Sincronizar";
+        syncBtn.appendChild(icon("sparkles", 13));
+        syncBtn.appendChild(document.createTextNode("Sync"));
         syncBtn.addEventListener("click", () => onSyncItem(item));
         actions.appendChild(syncBtn);
       }
@@ -265,14 +280,15 @@ export function mountLibrary(container, callbacks) {
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "card-action-btn is-danger";
-      delBtn.textContent = "Eliminar";
+      delBtn.title = "Eliminar de la biblioteca";
+      delBtn.appendChild(icon("trash", 14));
       delBtn.addEventListener("click", () => onDeleteItem(item));
       actions.appendChild(delBtn);
 
       body.appendChild(info);
       body.appendChild(actions);
 
-      card.appendChild(coverWrap);
+      card.appendChild(coverFrame);
       card.appendChild(body);
       grid.appendChild(card);
     });
@@ -289,8 +305,6 @@ export function mountLibrary(container, callbacks) {
       renderJobs();
       renderGrid();
     },
-    unmount() {
-      // Nada persistente fuera del DOM
-    },
+    unmount() {},
   };
 }

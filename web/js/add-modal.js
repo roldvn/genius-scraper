@@ -1,4 +1,5 @@
 import { searchGenius, submitAddAlbum, submitAddSong } from "./api.js";
+import { icon } from "./icons.js";
 import { appState, navigateToItem } from "./state.js";
 
 export function openAddModal(modalRoot, { onJobSubmitted }) {
@@ -25,7 +26,8 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   const closeBtn = document.createElement("button");
   closeBtn.type = "button";
   closeBtn.className = "modal-close";
-  closeBtn.textContent = "Cerrar";
+  closeBtn.setAttribute("aria-label", "Cerrar");
+  closeBtn.appendChild(icon("x", 16));
   header.appendChild(h2);
   header.appendChild(closeBtn);
 

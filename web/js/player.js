@@ -1,9 +1,11 @@
+import { icon } from "./icons.js";
 import {
   appState,
   createCoverElement,
-  navigateToItem,
   navigateToLibrary,
 } from "./state.js";
+
+const VOLUME_STORAGE_KEY = "fonoteca_volume";
 
 function pad2(n) {
   return String(n).padStart(2, "0");
@@ -15,7 +17,18 @@ function formatClock(sec) {
   }
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
-  return pad2(m) + ":" + pad2(s);
+  return `${pad2(m)}:${pad2(s)}`;
+}
+
+function loadSavedVolume() {
+  try {
+    const raw = window.localStorage.getItem(VOLUME_STORAGE_KEY);
+    const parsed = raw !== null ? Number.parseFloat(raw) : 1.0;
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) return parsed;
+  } catch {
+    // ignore storage errors
+  }
+  return 1.0;
 }
 
 export function mountPlayer(container, initialItem, initialTrackNum, callbacks) {
@@ -37,10 +50,13 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     autoSync: true,
     syncOffset: 0.0,
     progressByTrack: {},
+    volume: loadSavedVolume(),
+    muted: false,
   };
 
   let teleprompterRefs = null;
   let rafId = null;
+  let isDraggingSeek = false;
 
   // --- Build DOM skeleton ---
   const canvas = document.createElement("div");
@@ -55,8 +71,9 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   const backBtn = document.createElement("button");
   backBtn.type = "button";
   backBtn.className = "back-lib-btn";
-  backBtn.textContent = "← Biblioteca";
   backBtn.title = "Volver a la biblioteca";
+  backBtn.appendChild(icon("arrowLeft", 15));
+  backBtn.appendChild(document.createTextNode("Biblioteca"));
 
   const railCover = document.createElement("div");
   railCover.className = "rail-cover";
@@ -90,9 +107,10 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   const tracklistBtn = document.createElement("button");
   tracklistBtn.type = "button";
   tracklistBtn.className = "rail-toggle";
-  tracklistBtn.textContent = "Tracklist";
   tracklistBtn.title = "Atajo: L";
   tracklistBtn.hidden = isSingle;
+  tracklistBtn.appendChild(icon("listMusic", 15));
+  tracklistBtn.appendChild(document.createTextNode("Tracklist"));
 
   topRail.appendChild(railLeft);
   topRail.appendChild(trackStrip);
@@ -106,117 +124,180 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   stageInner.className = "stage-inner";
   stage.appendChild(stageInner);
 
-  const bottomBar = document.createElement("footer");
-  bottomBar.className = "bottom-bar";
+  // --- Docked Audio Player ---
+  const dock = document.createElement("footer");
+  dock.className = "player-dock";
 
-  const bottomLeft = document.createElement("div");
-  bottomLeft.className = "bottom-left";
+  // Left: Now playing cover & track info
+  const dockNow = document.createElement("div");
+  dockNow.className = isSingle ? "dock-now" : "dock-now is-clickable";
+  if (!isSingle) dockNow.title = "Abrir tracklist (L)";
+
+  const dockCover = document.createElement("div");
+  dockCover.className = "dock-cover";
+  dockCover.appendChild(createCoverElement(item));
+
+  const dockMeta = document.createElement("div");
+  dockMeta.className = "dock-track-meta";
+  const dockTrackTitle = document.createElement("div");
+  dockTrackTitle.className = "dock-track-title";
+  const dockTrackSub = document.createElement("div");
+  dockTrackSub.className = "dock-track-sub";
+  dockMeta.appendChild(dockTrackTitle);
+  dockMeta.appendChild(dockTrackSub);
+
+  dockNow.appendChild(dockCover);
+  dockNow.appendChild(dockMeta);
+
+  // Center: Transport + Seekbar
+  const dockCenter = document.createElement("div");
+  dockCenter.className = "dock-center";
+
+  const transport = document.createElement("div");
+  transport.className = "dock-transport";
+
   const prevTrackBtn = document.createElement("button");
   prevTrackBtn.type = "button";
-  prevTrackBtn.className = "bare-btn";
-  prevTrackBtn.textContent = "← Anterior";
-  prevTrackBtn.title = "Atajo: P";
+  prevTrackBtn.className = "dock-icon-btn";
+  prevTrackBtn.title = "Pista anterior (P)";
+  prevTrackBtn.setAttribute("aria-label", "Pista anterior");
   prevTrackBtn.hidden = isSingle;
-
-  const nextTrackBtn = document.createElement("button");
-  nextTrackBtn.type = "button";
-  nextTrackBtn.className = "bare-btn";
-  nextTrackBtn.textContent = "Siguiente →";
-  nextTrackBtn.title = "Atajo: N";
-  nextTrackBtn.hidden = isSingle;
-
-  bottomLeft.appendChild(prevTrackBtn);
-  bottomLeft.appendChild(nextTrackBtn);
-
-  const bottomRight = document.createElement("div");
-  bottomRight.className = "bottom-right";
-
-  const syncTrackBtn = document.createElement("button");
-  syncTrackBtn.type = "button";
-  syncTrackBtn.className = "bare-btn is-on";
-  syncTrackBtn.textContent = "Sincronizar audio";
-  syncTrackBtn.hidden = true;
-
-  const syncControls = document.createElement("span");
-  syncControls.className = "sync-controls";
-  syncControls.hidden = true;
+  prevTrackBtn.appendChild(icon("skipBack", 17));
 
   const playBtn = document.createElement("button");
   playBtn.type = "button";
-  playBtn.className = "bare-btn";
-  playBtn.textContent = "Reproducir";
-  playBtn.title = "Atajo: Espacio";
+  playBtn.className = "dock-play-btn";
+  playBtn.title = "Reproducir / Pausar (Espacio)";
+  playBtn.setAttribute("aria-label", "Reproducir o pausar");
+
+  const nextTrackBtn = document.createElement("button");
+  nextTrackBtn.type = "button";
+  nextTrackBtn.className = "dock-icon-btn";
+  nextTrackBtn.title = "Siguiente pista (N)";
+  nextTrackBtn.setAttribute("aria-label", "Siguiente pista");
+  nextTrackBtn.hidden = isSingle;
+  nextTrackBtn.appendChild(icon("skipForward", 17));
+
+  const restartBtn = document.createElement("button");
+  restartBtn.type = "button";
+  restartBtn.className = "dock-icon-btn";
+  restartBtn.title = "Reiniciar pista (R)";
+  restartBtn.setAttribute("aria-label", "Reiniciar pista");
+  restartBtn.appendChild(icon("rotateCcw", 15));
+
+  transport.appendChild(prevTrackBtn);
+  transport.appendChild(playBtn);
+  transport.appendChild(nextTrackBtn);
+  transport.appendChild(restartBtn);
+
+  const seekRow = document.createElement("div");
+  seekRow.className = "dock-seek-row";
+
+  const timeLeft = document.createElement("span");
+  timeLeft.className = "dock-time";
+  timeLeft.textContent = "00:00";
+
+  const seekTrack = document.createElement("div");
+  seekTrack.className = "seek-track";
+  const seekRail = document.createElement("div");
+  seekRail.className = "seek-rail";
+  const seekFill = document.createElement("div");
+  seekFill.className = "seek-fill";
+  const seekThumb = document.createElement("span");
+  seekThumb.className = "seek-thumb";
+  seekFill.appendChild(seekThumb);
+  seekRail.appendChild(seekFill);
+  seekTrack.appendChild(seekRail);
+
+  const timeRight = document.createElement("span");
+  timeRight.className = "dock-time dock-time--right";
+  timeRight.textContent = "00:00";
+
+  seekRow.appendChild(timeLeft);
+  seekRow.appendChild(seekTrack);
+  seekRow.appendChild(timeRight);
+
+  dockCenter.appendChild(transport);
+  dockCenter.appendChild(seekRow);
+
+  // Right: Tools (Auto/Offset/Volume/Mode/Sync)
+  const dockTools = document.createElement("div");
+  dockTools.className = "dock-tools";
+
+  const syncTrackBtn = document.createElement("button");
+  syncTrackBtn.type = "button";
+  syncTrackBtn.className = "pill-tool-btn is-on";
+  syncTrackBtn.hidden = true;
+  syncTrackBtn.appendChild(icon("sparkles", 14));
+  syncTrackBtn.appendChild(document.createTextNode("Sincronizar"));
 
   const autoBtn = document.createElement("button");
   autoBtn.type = "button";
-  autoBtn.className = "bare-btn is-quiet is-on";
+  autoBtn.className = "pill-tool-btn is-on";
+  autoBtn.title = "Sincronización automática (A)";
   autoBtn.textContent = "Auto";
-  autoBtn.title = "Atajo: A";
 
-  const offsetGroup = document.createElement("span");
-  offsetGroup.className = "offset-group";
-  offsetGroup.title = "Calibración manual ([ / ])";
+  const offsetPill = document.createElement("div");
+  offsetPill.className = "offset-pill";
+  offsetPill.title = "Calibración manual ([ / ])";
   const offsetMinusBtn = document.createElement("button");
   offsetMinusBtn.type = "button";
-  offsetMinusBtn.className = "bare-btn is-quiet";
-  offsetMinusBtn.textContent = "-";
+  offsetMinusBtn.className = "offset-step-btn";
+  offsetMinusBtn.textContent = "−";
   const offsetVal = document.createElement("span");
   offsetVal.className = "offset-val";
   offsetVal.textContent = "0.0s";
   const offsetPlusBtn = document.createElement("button");
   offsetPlusBtn.type = "button";
-  offsetPlusBtn.className = "bare-btn is-quiet";
+  offsetPlusBtn.className = "offset-step-btn";
   offsetPlusBtn.textContent = "+";
-  offsetGroup.appendChild(offsetMinusBtn);
-  offsetGroup.appendChild(offsetVal);
-  offsetGroup.appendChild(offsetPlusBtn);
+  offsetPill.appendChild(offsetMinusBtn);
+  offsetPill.appendChild(offsetVal);
+  offsetPill.appendChild(offsetPlusBtn);
 
-  syncControls.appendChild(playBtn);
-  syncControls.appendChild(autoBtn);
-  syncControls.appendChild(offsetGroup);
+  const volumeGroup = document.createElement("div");
+  volumeGroup.className = "volume-group";
+  const muteBtn = document.createElement("button");
+  muteBtn.type = "button";
+  muteBtn.className = "volume-btn";
+  muteBtn.title = "Silenciar";
+  muteBtn.setAttribute("aria-label", "Silenciar");
+  const volumeSlider = document.createElement("input");
+  volumeSlider.type = "range";
+  volumeSlider.className = "volume-slider";
+  volumeSlider.min = "0";
+  volumeSlider.max = "1";
+  volumeSlider.step = "0.02";
+  volumeSlider.value = String(state.volume);
+  volumeSlider.setAttribute("aria-label", "Volumen");
+  volumeGroup.appendChild(muteBtn);
+  volumeGroup.appendChild(volumeSlider);
 
   const modeBtn = document.createElement("button");
   modeBtn.type = "button";
-  modeBtn.className = "bare-btn is-quiet";
-  modeBtn.textContent = "Letra completa";
-  modeBtn.title = "Atajo: V";
+  modeBtn.className = "pill-tool-btn";
+  modeBtn.title = "Cambiar vista (V)";
 
-  const restartBtn = document.createElement("button");
-  restartBtn.type = "button";
-  restartBtn.className = "bare-btn is-quiet";
-  restartBtn.textContent = "Reiniciar";
-  restartBtn.title = "Atajo: R";
+  dockTools.appendChild(syncTrackBtn);
+  dockTools.appendChild(autoBtn);
+  dockTools.appendChild(offsetPill);
+  dockTools.appendChild(volumeGroup);
+  dockTools.appendChild(modeBtn);
 
-  const counter = document.createElement("span");
-  counter.className = "counter";
-  counter.textContent = "00 / 00";
-
-  bottomRight.appendChild(syncTrackBtn);
-  bottomRight.appendChild(syncControls);
-  bottomRight.appendChild(modeBtn);
-  bottomRight.appendChild(restartBtn);
-  bottomRight.appendChild(counter);
-
-  bottomBar.appendChild(bottomLeft);
-  bottomBar.appendChild(bottomRight);
-
-  const progressBar = document.createElement("div");
-  progressBar.className = "progress-bar";
-  progressBar.setAttribute("aria-hidden", "true");
-  const progressFill = document.createElement("div");
-  progressFill.className = "progress-fill";
-  progressBar.appendChild(progressFill);
+  dock.appendChild(dockNow);
+  dock.appendChild(dockCenter);
+  dock.appendChild(dockTools);
 
   const audio = document.createElement("audio");
   audio.preload = "metadata";
+  audio.volume = state.volume;
 
   canvas.appendChild(topRail);
   canvas.appendChild(stage);
-  canvas.appendChild(bottomBar);
-  canvas.appendChild(progressBar);
+  canvas.appendChild(dock);
   canvas.appendChild(audio);
 
-  // --- Overlay ---
+  // --- Tracklist Overlay ---
   const overlay = document.createElement("section");
   overlay.className = "overlay";
   overlay.setAttribute("role", "dialog");
@@ -250,13 +331,16 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   overlayTopActions.className = "overlay-top-actions";
   const overlaySyncAllBtn = document.createElement("button");
   overlaySyncAllBtn.type = "button";
-  overlaySyncAllBtn.className = "overlay-close";
-  overlaySyncAllBtn.style.color = "var(--accent)";
-  overlaySyncAllBtn.textContent = "Sincronizar pendientes";
+  overlaySyncAllBtn.className = "pill-tool-btn is-on";
+  overlaySyncAllBtn.appendChild(icon("sparkles", 14));
+  overlaySyncAllBtn.appendChild(document.createTextNode("Sincronizar pendientes"));
+
   const overlayCloseBtn = document.createElement("button");
   overlayCloseBtn.type = "button";
   overlayCloseBtn.className = "overlay-close";
-  overlayCloseBtn.textContent = "Cerrar";
+  overlayCloseBtn.appendChild(icon("x", 15));
+  overlayCloseBtn.appendChild(document.createTextNode("Cerrar"));
+
   overlayTopActions.appendChild(overlaySyncAllBtn);
   overlayTopActions.appendChild(overlayCloseBtn);
 
@@ -300,6 +384,34 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
         track.lines.length > 0 &&
         typeof saved === "number" &&
         saved >= track.lines.length - 1
+    );
+  }
+
+  function renderPlayButtonIcon(synced) {
+    playBtn.innerHTML = "";
+    playBtn.classList.toggle("is-manual", !synced);
+    if (!synced) {
+      playBtn.appendChild(icon("playFilled", 16));
+      playBtn.title = "Avanzar verso (Espacio)";
+      return;
+    }
+    playBtn.title = "Reproducir / Pausar (Espacio)";
+    playBtn.appendChild(icon(audio.paused ? "playFilled" : "pause", 17));
+  }
+
+  function renderVolumeControls() {
+    const effectiveMuted = state.muted || state.volume === 0;
+    muteBtn.innerHTML = "";
+    muteBtn.appendChild(icon(effectiveMuted ? "volumeX" : "volume2", 15));
+    volumeSlider.value = String(state.muted ? 0 : state.volume);
+  }
+
+  function renderModeButton() {
+    modeBtn.innerHTML = "";
+    modeBtn.classList.toggle("is-on", state.fullMode);
+    modeBtn.appendChild(icon(state.fullMode ? "alignLeft" : "bookOpen", 14));
+    modeBtn.appendChild(
+      document.createTextNode(state.fullMode ? "Teleprompter" : "Letra completa")
     );
   }
 
@@ -394,50 +506,60 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     });
   }
 
-  function renderFooterAndProgress() {
+  function renderDock() {
     const track = currentTrack();
     const total = (track.lines || []).length;
     const synced = isTrackSynced(track);
     const auto = isAutoActive();
 
+    dockTrackTitle.textContent = track.title || item.title || "";
+    dockTrackSub.textContent = isSingle
+      ? item.artist || ""
+      : `${item.artist} · ${pad2(track.number)}/${pad2(tracks.length)}`;
+
     prevTrackBtn.disabled = state.trackIndex === 0;
     nextTrackBtn.disabled = state.trackIndex >= tracks.length - 1;
 
-    syncControls.hidden = !synced;
+    renderPlayButtonIcon(synced);
+    renderVolumeControls();
+    renderModeButton();
+
+    autoBtn.hidden = !synced;
+    offsetPill.hidden = !synced;
+    volumeGroup.hidden = !synced;
     syncTrackBtn.hidden = synced || total === 0 || !appState.groqConfigured;
-    progressBar.classList.toggle("is-scrubbable", synced);
+    seekTrack.classList.toggle("is-scrubbable", synced);
 
     if (synced) {
-      playBtn.textContent = audio.paused ? "Reproducir" : "Pausar";
       autoBtn.textContent = state.autoSync ? "Auto" : "Manual";
       autoBtn.classList.toggle("is-on", state.autoSync);
       const sign = state.syncOffset > 0 ? "+" : "";
       offsetVal.textContent = `${sign}${state.syncOffset.toFixed(1)}s`;
     }
 
-    modeBtn.textContent = state.fullMode ? "Teleprompter" : "Letra completa";
-    modeBtn.classList.toggle("is-on", state.fullMode);
-
     if (total === 0) {
-      counter.textContent = "00 / 00";
-      progressFill.style.width = "0%";
+      timeLeft.textContent = "00:00";
+      timeRight.textContent = "00:00";
+      seekFill.style.width = "0%";
     } else if (auto) {
       const dur =
         Number.isFinite(audio.duration) && audio.duration > 0
           ? audio.duration
           : track.duration || 0;
       const cur = audio.currentTime || 0;
-      const shown = Math.max(0, state.lineIndex + 1);
-      counter.textContent = `${formatClock(cur)} / ${formatClock(dur)} · ${pad2(shown)}/${pad2(total)}`;
+      timeLeft.textContent = formatClock(cur);
+      timeRight.textContent = formatClock(dur);
       const pct = dur > 0 ? Math.min(100, (cur / dur) * 100) : 0;
-      progressFill.style.width = `${pct.toFixed(2)}%`;
+      seekFill.style.width = `${pct.toFixed(2)}%`;
     } else if (state.fullMode) {
-      counter.textContent = `${pad2(total)} / ${pad2(total)}`;
-      progressFill.style.width = "100%";
+      timeLeft.textContent = pad2(total);
+      timeRight.textContent = `${pad2(total)} v`;
+      seekFill.style.width = "100%";
     } else {
       const shown = Math.max(0, state.lineIndex + 1);
-      counter.textContent = `${pad2(shown)} / ${pad2(total)}`;
-      progressFill.style.width = `${Math.round((shown / total) * 100)}%`;
+      timeLeft.textContent = pad2(shown);
+      timeRight.textContent = `${pad2(total)} v`;
+      seekFill.style.width = `${Math.round((shown / total) * 100)}%`;
     }
   }
 
@@ -523,9 +645,12 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     const readyScreen = document.createElement("div");
     readyScreen.className = "ready-screen";
 
+    const coverHalo = document.createElement("div");
+    coverHalo.className = "ready-cover-halo";
     const readyCover = document.createElement("div");
     readyCover.className = "ready-cover";
     readyCover.appendChild(createCoverElement(item));
+    coverHalo.appendChild(readyCover);
 
     const readyContent = document.createElement("div");
     readyContent.className = "ready-content";
@@ -563,7 +688,8 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
       const cta = document.createElement("button");
       cta.type = "button";
       cta.className = "ready-sync-cta";
-      cta.textContent = "Sincronizar audio con Whisper";
+      cta.appendChild(icon("sparkles", 14));
+      cta.appendChild(document.createTextNode("Sincronizar audio con Whisper"));
       cta.addEventListener("click", (e) => {
         e.stopPropagation();
         if (callbacks.onRequestSync) {
@@ -573,7 +699,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
       readyContent.appendChild(cta);
     }
 
-    readyScreen.appendChild(readyCover);
+    readyScreen.appendChild(coverHalo);
     readyScreen.appendChild(readyContent);
 
     const linesWrap = document.createElement("div");
@@ -725,7 +851,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
       }
       renderTrackStrip();
     }
-    renderFooterAndProgress();
+    renderDock();
   }
 
   function startSyncLoop() {
@@ -749,7 +875,10 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   }
 
   function togglePlayPause() {
-    if (!isTrackSynced(currentTrack())) return;
+    if (!isTrackSynced(currentTrack())) {
+      advanceLine();
+      return;
+    }
     if (audio.paused) {
       audio.play().catch(() => {});
     } else {
@@ -781,7 +910,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     }
     loadAudioForCurrentTrack(Boolean(autoPlay));
     renderTrackStrip();
-    renderFooterAndProgress();
+    renderDock();
     buildStageForCurrentTrack();
     renderOverlay();
   }
@@ -796,7 +925,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     state.lineIndex = idx;
     state.progressByTrack[state.trackIndex] = state.lineIndex;
     updateTeleprompterState(-1);
-    renderFooterAndProgress();
+    renderDock();
     renderTrackStrip();
   }
 
@@ -820,7 +949,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
       state.lineIndex += 1;
       state.progressByTrack[state.trackIndex] = state.lineIndex;
       updateTeleprompterState(state.lineIndex);
-      renderFooterAndProgress();
+      renderDock();
       renderTrackStrip();
     } else if (state.trackIndex < tracks.length - 1) {
       selectTrack(state.trackIndex + 1);
@@ -842,7 +971,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
       state.lineIndex -= 1;
       state.progressByTrack[state.trackIndex] = state.lineIndex;
       updateTeleprompterState(-1);
-      renderFooterAndProgress();
+      renderDock();
       renderTrackStrip();
     }
   }
@@ -860,7 +989,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     } else {
       updateTeleprompterState(-1);
     }
-    renderFooterAndProgress();
+    renderDock();
     renderTrackStrip();
   }
 
@@ -870,7 +999,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     if (!state.fullMode && state.lineIndex >= 0) {
       updateTeleprompterState(-1);
     }
-    renderFooterAndProgress();
+    renderDock();
   }
 
   function toggleAutoSync() {
@@ -884,19 +1013,47 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     if (!state.fullMode && state.lineIndex < 0) {
       buildStageForCurrentTrack();
     }
-    renderFooterAndProgress();
+    renderDock();
   }
 
   function adjustOffset(delta) {
     state.syncOffset = Math.round((state.syncOffset + delta) * 10) / 10;
     syncTeleprompterToAudio();
-    renderFooterAndProgress();
+    renderDock();
   }
 
   function toggleOverlay(forceState) {
     if (isSingle) return;
     state.overlayOpen = typeof forceState === "boolean" ? forceState : !state.overlayOpen;
     renderOverlay();
+  }
+
+  function applySeekFromClientX(clientX) {
+    const track = currentTrack();
+    if (!isTrackSynced(track)) return;
+    const dur =
+      Number.isFinite(audio.duration) && audio.duration > 0
+        ? audio.duration
+        : track.duration || 0;
+    if (dur <= 0) return;
+    const rect = seekRail.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    audio.currentTime = ratio * dur;
+    syncTeleprompterToAudio();
+  }
+
+  function onPointerMove(e) {
+    if (!isDraggingSeek) return;
+    applySeekFromClientX(e.clientX);
+  }
+
+  function onPointerUp() {
+    if (!isDraggingSeek) return;
+    isDraggingSeek = false;
+    seekTrack.classList.remove("is-dragging");
+    document.removeEventListener("pointermove", onPointerMove);
+    document.removeEventListener("pointerup", onPointerUp);
   }
 
   // --- Wire Events ---
@@ -906,6 +1063,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
       brandBtn.blur();
       toggleOverlay(true);
     });
+    dockNow.addEventListener("click", () => toggleOverlay(true));
   }
   tracklistBtn.addEventListener("click", () => {
     tracklistBtn.blur();
@@ -963,34 +1121,52 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     }
   });
 
-  progressBar.addEventListener("click", (e) => {
-    const track = currentTrack();
-    if (!isTrackSynced(track)) return;
-    const dur =
-      Number.isFinite(audio.duration) && audio.duration > 0
-        ? audio.duration
-        : track.duration || 0;
-    if (dur <= 0) return;
-    const rect = progressBar.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    audio.currentTime = ratio * dur;
-    syncTeleprompterToAudio();
+  muteBtn.addEventListener("click", () => {
+    muteBtn.blur();
+    state.muted = !state.muted;
+    audio.muted = state.muted;
+    renderVolumeControls();
+  });
+
+  volumeSlider.addEventListener("input", () => {
+    const val = Number.parseFloat(volumeSlider.value);
+    if (!Number.isFinite(val)) return;
+    state.volume = val;
+    state.muted = val === 0;
+    audio.muted = state.muted;
+    audio.volume = val;
+    try {
+      window.localStorage.setItem(VOLUME_STORAGE_KEY, String(val));
+    } catch {
+      // ignore
+    }
+    renderVolumeControls();
+  });
+
+  seekTrack.addEventListener("pointerdown", (e) => {
+    if (!isTrackSynced(currentTrack())) return;
+    e.preventDefault();
+    isDraggingSeek = true;
+    seekTrack.classList.add("is-dragging");
+    applySeekFromClientX(e.clientX);
+    document.addEventListener("pointermove", onPointerMove);
+    document.addEventListener("pointerup", onPointerUp);
   });
 
   audio.addEventListener("play", () => {
     startSyncLoop();
-    renderFooterAndProgress();
+    renderDock();
   });
   audio.addEventListener("pause", () => {
     stopSyncLoop();
-    renderFooterAndProgress();
+    renderDock();
   });
   audio.addEventListener("seeked", syncTeleprompterToAudio);
-  audio.addEventListener("loadedmetadata", renderFooterAndProgress);
+  audio.addEventListener("loadedmetadata", renderDock);
   audio.addEventListener("ended", () => {
     stopSyncLoop();
     syncTeleprompterToAudio();
-    renderFooterAndProgress();
+    renderDock();
     if (isAutoActive() && state.trackIndex < tracks.length - 1) {
       selectTrack(state.trackIndex + 1, true);
     }
@@ -1012,7 +1188,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (
       e.target &&
-      (e.target.closest("input, textarea, select, [contenteditable]"))
+      e.target.closest("input, textarea, select, [contenteditable]")
     ) {
       return;
     }
@@ -1101,7 +1277,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
 
   loadAudioForCurrentTrack(false);
   renderTrackStrip();
-  renderFooterAndProgress();
+  renderDock();
   buildStageForCurrentTrack();
 
   return {
@@ -1120,12 +1296,13 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
         loadAudioForCurrentTrack(false);
       }
       renderTrackStrip();
-      renderFooterAndProgress();
+      renderDock();
       buildStageForCurrentTrack();
       renderOverlay();
     },
     unmount() {
       stopSyncLoop();
+      onPointerUp();
       document.removeEventListener("keydown", onKeyDown);
       audio.pause();
       audio.removeAttribute("src");

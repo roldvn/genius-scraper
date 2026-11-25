@@ -1,16 +1,23 @@
 :root {
   --bg: #0d0c0c;
-  --surface: #151313;
-  --surface-raised: #1d1a19;
+  --surface: #151414;
+  --surface-raised: #1e1c1b;
+  --surface-hover: #252220;
   --overlay: #111010;
-  --border: #252220;
+  --border: rgba(246, 244, 239, 0.08);
+  --border-strong: rgba(246, 244, 239, 0.16);
   --ink: #f6f4ef;
-  --muted: #78736d;
-  --subtle: #4b4743;
+  --muted: #8b857f;
+  --subtle: #504b47;
   --ghost-num: #1a1817;
   --accent: #d83a2e;
   --accent-hover: #e8483c;
   --accent-soft: rgba(216, 58, 46, 0.14);
+  --radius-xs: 8px;
+  --radius-sm: 12px;
+  --radius-md: 16px;
+  --radius-lg: 22px;
+  --radius-pill: 999px;
   --font-display: 'Space Grotesk', -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
   --font-body: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
 }
@@ -35,17 +42,42 @@ html, body {
 }
 
 button {
-  font: inherit;
+  font-family: var(--font-body);
+  font-size: inherit;
+  line-height: 1.2;
   color: inherit;
   background: transparent;
   border: 0;
   padding: 0;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  transition:
+    color 150ms ease,
+    background-color 150ms ease,
+    border-color 150ms ease,
+    transform 120ms ease,
+    opacity 150ms ease;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid rgba(216, 58, 46, 0.65);
+  outline-offset: 2px;
 }
 
 input, select {
   font: inherit;
   color: inherit;
+}
+
+.ui-icon {
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: middle;
 }
 
 ::-webkit-scrollbar {
@@ -58,12 +90,12 @@ input, select {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--border);
-  border-radius: 4px;
+  background: rgba(246, 244, 239, 0.12);
+  border-radius: var(--radius-pill);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--subtle);
+  background: rgba(246, 244, 239, 0.24);
 }
 
 .cover-fallback {
@@ -75,8 +107,8 @@ input, select {
   justify-content: center;
   position: relative;
   background:
-    radial-gradient(circle at 50% 50%, rgba(216, 58, 46, 0.16) 0%, transparent 56%),
-    linear-gradient(145deg, #1b1817 0%, #100f0e 100%);
+    radial-gradient(circle at 50% 50%, rgba(216, 58, 46, 0.18) 0%, transparent 56%),
+    linear-gradient(145deg, #1d1a19 0%, #100f0e 100%);
   color: var(--ink);
   user-select: none;
   overflow: hidden;
