@@ -80,6 +80,24 @@ input, select {
   vertical-align: middle;
 }
 
+.icon-ghost-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  color: var(--muted);
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.icon-ghost-btn:hover {
+  color: var(--ink);
+  background: rgba(246, 244, 239, 0.08);
+}
+
+.icon-ghost-btn:active {
+  transform: scale(0.96);
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;

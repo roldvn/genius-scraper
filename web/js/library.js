@@ -56,6 +56,35 @@ export function mountLibrary(container, callbacks) {
   titleGroup.appendChild(kicker);
   titleGroup.appendChild(h1);
 
+  const headerActions = document.createElement("div");
+  headerActions.className = "library-header-actions";
+
+  const settingsBtn = document.createElement("button");
+  settingsBtn.type = "button";
+  settingsBtn.className = "icon-ghost-btn";
+  settingsBtn.title = "Configuración";
+  settingsBtn.setAttribute("aria-label", "Configuración");
+  settingsBtn.appendChild(icon("settings", 18));
+  settingsBtn.addEventListener("click", () => {
+    if (onOpenSettingsModal) onOpenSettingsModal();
+  });
+
+  const addBtn = document.createElement("button");
+  addBtn.type = "button";
+  addBtn.className = "primary-btn";
+  addBtn.appendChild(icon("plus", 16));
+  addBtn.appendChild(document.createTextNode("Añadir"));
+  addBtn.addEventListener("click", () => onOpenAddModal());
+
+  headerActions.appendChild(settingsBtn);
+  headerActions.appendChild(addBtn);
+
+  header.appendChild(titleGroup);
+  header.appendChild(headerActions);
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "library-toolbar";
+
   const controls = document.createElement("div");
   controls.className = "library-controls";
 
@@ -93,46 +122,30 @@ export function mountLibrary(container, callbacks) {
     pills.appendChild(btn);
   });
 
-  const settingsBtn = document.createElement("button");
-  settingsBtn.type = "button";
-  settingsBtn.className = "secondary-btn";
-  settingsBtn.title = "Configuración de Whisper, portadas y reproductor";
-  settingsBtn.appendChild(icon("settings", 15));
-  settingsBtn.appendChild(document.createTextNode("Ajustes"));
-  settingsBtn.addEventListener("click", () => {
-    if (onOpenSettingsModal) onOpenSettingsModal();
-  });
-
-  const addBtn = document.createElement("button");
-  addBtn.type = "button";
-  addBtn.className = "primary-btn";
-  addBtn.appendChild(icon("plus", 16));
-  addBtn.appendChild(document.createTextNode("Añadir"));
-  addBtn.addEventListener("click", () => onOpenAddModal());
-
   controls.appendChild(searchPill);
   controls.appendChild(pills);
-  controls.appendChild(settingsBtn);
-  controls.appendChild(addBtn);
-
-  header.appendChild(titleGroup);
-  header.appendChild(controls);
 
   const jobsBanner = document.createElement("div");
   jobsBanner.className = "jobs-banner";
 
   const metaRow = document.createElement("div");
   metaRow.className = "library-meta-row";
+  metaRow.style.padding = "0";
   const countLabel = document.createElement("span");
   const hintLabel = document.createElement("span");
+  metaRow.style.gap = "14px";
   metaRow.appendChild(countLabel);
   metaRow.appendChild(hintLabel);
 
+  toolbar.appendChild(controls);
+  toolbar.appendChild(metaRow);
+
   const gridWrap = document.createElement("div");
+  gridWrap.style.marginTop = "20px";
 
   shell.appendChild(header);
   shell.appendChild(jobsBanner);
-  shell.appendChild(metaRow);
+  shell.appendChild(toolbar);
   shell.appendChild(gridWrap);
 
   container.innerHTML = "";

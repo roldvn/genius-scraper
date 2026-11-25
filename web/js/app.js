@@ -8,8 +8,14 @@ import {
 import { openAddModal } from "./add-modal.js";
 import { mountLibrary } from "./library.js";
 import { mountPlayer } from "./player.js";
-import { openSettingsModal } from "./settings-modal.js";
-import { appState, navigateToLibrary, parseRoute } from "./state.js";
+import { mountSettings } from "./settings.js";
+import {
+  appState,
+  navigateBackFromSettings,
+  navigateToLibrary,
+  navigateToSettings,
+  parseRoute,
+} from "./state.js";
 
 const appRoot = document.getElementById("app");
 const modalRoot = document.getElementById("modalRoot");
@@ -105,22 +111,18 @@ function handleOpenAddModal() {
 }
 
 function handleOpenSettingsModal() {
-  openSettingsModal(modalRoot, {
-    async onSaved(updatedSettings) {
-      const st = updatedSettings?.status || {};
-      appState.syncReady = Boolean(st.syncReady);
-      appState.groqConfigured = appState.syncReady;
-      appState.syncProviderLabel = st.syncProviderLabel || "";
-      if (updatedSettings?.player) {
-        appState.playerSettings = updatedSettings.player;
-      }
-      await refreshLibraryData();
-      if (currentView && typeof currentView.getItemId === "function") {
-        const currentItem = await fetchItem(currentView.getItemId());
-        currentView.updateItem(currentItem);
-      }
-    },
-  });
+  navigateToSettings();
+}
+
+async function handleSettingsSaved(updatedSettings) {
+  const st = updatedSettings?.status || {};
+  appState.syncReady = Boolean(st.syncReady);
+  appState.groqConfigured = appState.syncReady;
+  appState.syncProviderLabel = st.syncProviderLabel || "";
+  if (updatedSettings?.player) {
+    appState.playerSettings = updatedSettings.player;
+  }
+  await refreshLibraryData();
 }
 
 async function handleSyncItem(item) {
@@ -157,6 +159,19 @@ async function handleDeleteItem(item) {
 
 async function renderRoute() {
   const route = parseRoute();
+
+  if (route.view === "settings") {
+    if (currentView) {
+      currentView.unmount();
+      currentView = null;
+    }
+    document.title = "Configuración — Fonoteca";
+    currentView = mountSettings(appRoot, {
+      onBack: navigateBackFromSettings,
+      onSaved: handleSettingsSaved,
+    });
+    return;
+  }
 
   if (route.view === "player") {
     if (

@@ -12,11 +12,15 @@ export const appState = {
   filterType: "all", // "all" | "album" | "song"
   searchQuery: "",
   modalOpen: false,
+  lastNonSettingsHash: "#/",
 };
 
 export function parseRoute(hash = window.location.hash) {
   const cleaned = (hash || "#/").replace(/^#/, "");
   const parts = cleaned.split("/").filter(Boolean);
+  if (parts[0] === "settings") {
+    return { view: "settings" };
+  }
   if (parts[0] === "item" && parts[1]) {
     const itemId = decodeURIComponent(parts[1]);
     let trackNumber = null;
@@ -33,6 +37,19 @@ export function parseRoute(hash = window.location.hash) {
 
 export function navigateToLibrary() {
   window.location.hash = "#/";
+}
+
+export function navigateToSettings() {
+  const cur = window.location.hash || "#/";
+  if (!cur.startsWith("#/settings")) {
+    appState.lastNonSettingsHash = cur;
+  }
+  window.location.hash = "#/settings";
+}
+
+export function navigateBackFromSettings() {
+  const target = appState.lastNonSettingsHash;
+  window.location.hash = target && !target.startsWith("#/settings") ? target : "#/";
 }
 
 export function navigateToItem(itemId, trackNumber = null) {

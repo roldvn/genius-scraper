@@ -120,10 +120,10 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
 
   const settingsBtn = document.createElement("button");
   settingsBtn.type = "button";
-  settingsBtn.className = "rail-toggle";
+  settingsBtn.className = "icon-ghost-btn";
   settingsBtn.title = "Configuración";
   settingsBtn.setAttribute("aria-label", "Configuración");
-  settingsBtn.appendChild(icon("settings", 15));
+  settingsBtn.appendChild(icon("settings", 17));
   settingsBtn.addEventListener("click", () => {
     settingsBtn.blur();
     if (callbacks.onOpenSettings) callbacks.onOpenSettings();
