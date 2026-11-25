@@ -2,6 +2,7 @@ import { icon } from "./icons.js";
 import {
   appState,
   createCoverElement,
+  navigateToEditor,
   navigateToLibrary,
 } from "./state.js";
 
@@ -118,6 +119,17 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   tracklistBtn.appendChild(icon("listMusic", 15));
   tracklistBtn.appendChild(document.createTextNode("Tracklist"));
 
+  const editBtn = document.createElement("button");
+  editBtn.type = "button";
+  editBtn.className = "icon-ghost-btn";
+  editBtn.title = "Editar portada, detalles y letra";
+  editBtn.setAttribute("aria-label", "Editar");
+  editBtn.appendChild(icon("edit", 16));
+  editBtn.addEventListener("click", () => {
+    editBtn.blur();
+    navigateToEditor(item.id, currentTrack().number);
+  });
+
   const settingsBtn = document.createElement("button");
   settingsBtn.type = "button";
   settingsBtn.className = "icon-ghost-btn";
@@ -130,6 +142,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   });
 
   railRight.appendChild(tracklistBtn);
+  railRight.appendChild(editBtn);
   railRight.appendChild(settingsBtn);
 
   topRail.appendChild(railLeft);
@@ -1305,6 +1318,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   buildStageForCurrentTrack();
 
   return {
+    viewName: "player",
     getItemId() {
       return item.id;
     },

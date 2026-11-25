@@ -1,5 +1,5 @@
 import { icon } from "./icons.js";
-import { appState, createCoverElement, navigateToItem } from "./state.js";
+import { appState, createCoverElement, navigateToEditor, navigateToItem } from "./state.js";
 
 function createJobRow(job) {
   const row = document.createElement("div");
@@ -292,6 +292,14 @@ export function mountLibrary(container, callbacks) {
       openBtn.appendChild(document.createTextNode("Abrir"));
       openBtn.addEventListener("click", () => navigateToItem(item.id));
       actions.appendChild(openBtn);
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "card-action-btn";
+      editBtn.title = "Editar portada, detalles y letra";
+      editBtn.appendChild(icon("edit", 13));
+      editBtn.addEventListener("click", () => navigateToEditor(item.id));
+      actions.appendChild(editBtn);
 
       if (appState.syncReady && item.syncedTrackCount < item.trackCount) {
         const syncBtn = document.createElement("button");

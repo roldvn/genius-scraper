@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -16,9 +16,16 @@ from genius_scraper.library import (
     add_song,
     delete_item,
     get_item,
+    get_track_genius_diff,
     list_items,
     migrate_legacy_angel_mercado,
+    refresh_item_cover,
+    refresh_track_genius_lyrics,
     resolve_media_path,
+    revert_track_to_genius,
+    save_uploaded_cover,
+    update_item_metadata,
+    update_track_lyrics,
     validate_item_id,
 )
 from genius_scraper.settings import (
@@ -64,6 +71,26 @@ class SyncItemRequest(BaseModel):
     onlyUnsynced: bool = False
     forceDownload: bool = False
     forceTranscribe: bool = False
+
+
+class TrackTitlePatch(BaseModel):
+    number: int
+    title: str
+
+
+class UpdateItemRequest(BaseModel):
+    artist: str | None = None
+    title: str | None = None
+    year: str | None = None
+    tracks: list[TrackTitlePatch] | None = None
+
+
+class RefreshCoverRequest(BaseModel):
+    source: str | None = None
+
+
+class UpdateLyricsRequest(BaseModel):
+    rawText: str = ""
 
 
 @app.get("/", include_in_schema=False)
@@ -131,6 +158,111 @@ def api_delete_item(item_id: str) -> dict:
     if not deleted:
         raise HTTPException(status_code=404, detail="Ítem no encontrado.")
     return {"deleted": True, "id": item_id}
+
+
+@app.patch("/api/items/{item_id}")
+def api_update_item(item_id: str, body: UpdateItemRequest) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    track_map = {t.number: t.title for t in body.tracks} if body.tracks else None
+    try:
+        return update_item_metadata(
+            item_id=item_id,
+            artist=body.artist,
+            title=body.title,
+            year=body.year,
+            track_titles=track_map,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/items/{item_id}/cover")
+async def api_upload_cover(item_id: str, file: UploadFile = File(...)) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    content = await file.read()
+    try:
+        return save_uploaded_cover(
+            item_id=item_id,
+            content=content,
+            content_type=file.content_type or "",
+            filename=file.filename or "",
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/items/{item_id}/cover/refresh")
+def api_refresh_cover(item_id: str, body: RefreshCoverRequest | None = Body(default=None)) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        return refresh_item_cover(item_id, source=body.source if body else None)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/items/{item_id}/tracks/{track_number}/lyrics")
+def api_update_track_lyrics(item_id: str, track_number: int, body: UpdateLyricsRequest) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        return update_track_lyrics(item_id, track_number, body.rawText)
+    except (KeyError, LookupError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/items/{item_id}/tracks/{track_number}/diff")
+def api_get_track_diff(item_id: str, track_number: int) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        return get_track_genius_diff(item_id, track_number)
+    except (KeyError, LookupError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/items/{item_id}/tracks/{track_number}/genius-refresh")
+def api_refresh_track_genius(item_id: str, track_number: int) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        return refresh_track_genius_lyrics(item_id, track_number)
+    except (KeyError, LookupError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/items/{item_id}/tracks/{track_number}/revert-genius")
+def api_revert_track_genius(item_id: str, track_number: int) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        return revert_track_to_genius(item_id, track_number)
+    except (KeyError, LookupError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/search")

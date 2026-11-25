@@ -1,3 +1,4 @@
+import difflib
 import json
 import os
 import re
@@ -7,6 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from genius_scraper.client import (
+    CONTENT_TYPE_EXT,
     download_image,
     fetch_html,
     search_genius,
@@ -83,9 +85,54 @@ def is_track_synced(track: dict) -> bool:
 def _cover_src(item_id: str, cover_filename: str | None) -> str | None:
     if not cover_filename:
         return None
-    if resolve_media_path(item_id, cover_filename) is None:
+    resolved = resolve_media_path(item_id, cover_filename)
+    if resolved is None:
         return None
-    return f"/media/{item_id}/{cover_filename}"
+    try:
+        mtime = int(resolved.stat().st_mtime)
+        return f"/media/{item_id}/{cover_filename}?v={mtime}"
+    except OSError:
+        return f"/media/{item_id}/{cover_filename}"
+
+
+def _strip_timestamps(lines: list[dict]) -> list[dict]:
+    return [
+        {
+            "text": line.get("text", ""),
+            "section": line.get("section"),
+            "sectionStart": bool(line.get("sectionStart")),
+        }
+        for line in (lines or [])
+    ]
+
+
+def lines_to_raw_text(lines: list[dict]) -> str:
+    """Convierte versos estructurados a texto editable con encabezados [Sección]."""
+    if not lines:
+        return ""
+    out: list[str] = []
+    active_section: str | None = None
+    for idx, line in enumerate(lines):
+        sec = line.get("section")
+        sec_start = bool(line.get("sectionStart"))
+        if sec and (sec_start or (idx == 0 and sec != active_section) or sec != active_section):
+            if out:
+                out.append("")
+            out.append(f"[{sec}]")
+            active_section = sec
+        elif sec is None and active_section is not None:
+            if out:
+                out.append("")
+            active_section = None
+        out.append(line.get("text", ""))
+    return "\n".join(out).strip()
+
+
+def _is_track_edited(track: dict) -> bool:
+    genius_lines = track.get("geniusLines")
+    if not isinstance(genius_lines, list):
+        return False
+    return lines_to_raw_text(track.get("lines") or []) != lines_to_raw_text(genius_lines)
 
 
 def serialize_item_summary(item: dict) -> dict:
@@ -114,9 +161,13 @@ def serialize_item_detail(item: dict) -> dict:
     for t in item.get("tracks") or []:
         audio_rel = t.get("audio")
         audio_valid = bool(audio_rel and resolve_media_path(item_id, audio_rel))
+        lines = t.get("lines") or []
         tracks_out.append(
             {
                 **t,
+                "rawText": lines_to_raw_text(lines),
+                "lyricsEdited": _is_track_edited(t),
+                "hasGeniusSnapshot": isinstance(t.get("geniusLines"), list),
                 "audioSrc": f"/media/{item_id}/{audio_rel}" if audio_valid else None,
                 "synced": is_track_synced(t) and audio_valid,
             }
@@ -328,6 +379,7 @@ def add_album(
             "title": t_title,
             "geniusUrl": t_url,
             "lines": lines,
+            "geniusLines": _strip_timestamps(lines),
         }
         # Conservar audio previo si ya estaba descargado para la misma pista
         if prev_t and prev_t.get("audio") and resolve_media_path(item_id, prev_t["audio"]):
@@ -439,6 +491,7 @@ def add_song(
                 "title": final_title,
                 "geniusUrl": resolved_url,
                 "lines": lines,
+                "geniusLines": _strip_timestamps(lines),
             }
         ],
     }
@@ -529,5 +582,437 @@ def migrate_legacy_angel_mercado(fetch_cover: bool = True) -> dict | None:
         "createdAt": _now_iso(),
         "tracks": tracks_out,
     }
+    save_item(item)
+    return get_item(item_id)
+
+
+# --- Edición de ítems, carátulas propias y comparador con Genius ---
+
+MAX_COVER_BYTES = 15 * 1024 * 1024
+
+
+def preserve_timestamps_on_edit(old_lines: list[dict], new_lines: list[dict]) -> list[dict]:
+    """Conserva o interpola marcas de tiempo al editar versos sin romper la sincronización."""
+    out = _strip_timestamps(new_lines)
+    if not out:
+        return out
+    if not old_lines or not any(isinstance(l.get("start"), (int, float)) for l in old_lines):
+        return out
+
+    old_keys = [re.sub(r"\s+", " ", (l.get("text") or "").strip().lower()) for l in old_lines]
+    new_keys = [re.sub(r"\s+", " ", (l.get("text") or "").strip().lower()) for l in out]
+    sm = difflib.SequenceMatcher(None, old_keys, new_keys, autojunk=False)
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                src = old_lines[i1 + offset]
+                dst = out[j1 + offset]
+                if isinstance(src.get("start"), (int, float)):
+                    dst["start"] = src["start"]
+                if isinstance(src.get("end"), (int, float)):
+                    dst["end"] = src["end"]
+                if isinstance(src.get("confidence"), (int, float)):
+                    dst["confidence"] = src["confidence"]
+        elif tag == "replace":
+            old_span = [l for l in old_lines[i1:i2] if isinstance(l.get("start"), (int, float))]
+            new_cnt = j2 - j1
+            if old_span and len(old_span) == new_cnt:
+                for offset in range(new_cnt):
+                    src = old_span[offset]
+                    dst = out[j1 + offset]
+                    dst["start"] = src["start"]
+                    if isinstance(src.get("end"), (int, float)):
+                        dst["end"] = src["end"]
+                    dst["confidence"] = src.get("confidence", 1.0)
+            elif old_span and new_cnt > 0:
+                t_start = float(old_span[0]["start"])
+                t_end = float(old_span[-1].get("end") or old_span[-1]["start"] + 1.5)
+                step = max(0.25, (t_end - t_start) / new_cnt)
+                for offset in range(new_cnt):
+                    s = t_start + offset * step
+                    out[j1 + offset]["start"] = round(s, 3)
+                    out[j1 + offset]["end"] = round(s + step * 0.9, 3)
+                    out[j1 + offset]["confidence"] = 0.5
+
+    # Interpolar versos nuevos insertados entre vecinos con tiempo
+    n = len(out)
+    timed_indices = [idx for idx, l in enumerate(out) if isinstance(l.get("start"), (int, float))]
+    if timed_indices:
+        idx = 0
+        while idx < n:
+            if isinstance(out[idx].get("start"), (int, float)):
+                idx += 1
+                continue
+            run_start = idx
+            while idx < n and not isinstance(out[idx].get("start"), (int, float)):
+                idx += 1
+            run_end = idx - 1
+            run_len = run_end - run_start + 1
+
+            prev_t_idx = max((k for k in timed_indices if k < run_start), default=None)
+            next_t_idx = min((k for k in timed_indices if k > run_end), default=None)
+
+            if prev_t_idx is not None and next_t_idx is not None:
+                t0 = float(out[prev_t_idx].get("end") or out[prev_t_idx]["start"])
+                t1 = float(out[next_t_idx]["start"])
+                if t1 <= t0 + 0.1 * run_len:
+                    t0 = float(out[prev_t_idx]["start"])
+                span = max(0.2 * run_len, t1 - t0)
+                step = span / run_len
+                for k in range(run_len):
+                    s = t0 + k * step
+                    out[run_start + k]["start"] = round(s, 3)
+                    out[run_start + k]["end"] = round(s + step * 0.9, 3)
+                    out[run_start + k]["confidence"] = 0.0
+            elif prev_t_idx is not None:
+                t0 = float(out[prev_t_idx].get("end") or float(out[prev_t_idx]["start"]) + 1.5)
+                for k in range(run_len):
+                    s = t0 + k * 1.5
+                    out[run_start + k]["start"] = round(s, 3)
+                    out[run_start + k]["end"] = round(s + 1.3, 3)
+                    out[run_start + k]["confidence"] = 0.0
+            elif next_t_idx is not None:
+                t1 = float(out[next_t_idx]["start"])
+                t0 = max(0.0, t1 - run_len * 1.5)
+                step = max(0.2, (t1 - t0) / run_len)
+                for k in range(run_len):
+                    s = t0 + k * step
+                    out[run_start + k]["start"] = round(s, 3)
+                    out[run_start + k]["end"] = round(s + step * 0.9, 3)
+                    out[run_start + k]["confidence"] = 0.0
+
+        # Garantizar orden estrictamente creciente en los inicios
+        for k in range(1, n):
+            prev_s = float(out[k - 1]["start"])
+            cur_s = float(out[k]["start"])
+            if cur_s < prev_s + 0.12:
+                out[k]["start"] = round(prev_s + 0.12, 3)
+                if float(out[k].get("end") or 0) <= out[k]["start"]:
+                    out[k]["end"] = round(out[k]["start"] + 0.3, 3)
+
+    return out
+
+
+def compute_lyrics_diff(local_lines: list[dict], genius_lines: list[dict]) -> dict:
+    """Genera un diff estructurado lado a lado agrupado por bloques comparables."""
+    left_arr = lines_to_raw_text(local_lines).splitlines()
+    right_arr = lines_to_raw_text(genius_lines).splitlines()
+    sm = difflib.SequenceMatcher(None, left_arr, right_arr, autojunk=False)
+
+    stats = {"equal": 0, "changed": 0, "added": 0, "removed": 0}
+    blocks: list[dict] = []
+    block_id = 0
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        rows: list[dict] = []
+        if tag == "equal":
+            stats["equal"] += i2 - i1
+            for off in range(i2 - i1):
+                rows.append(
+                    {
+                        "type": "equal",
+                        "left": left_arr[i1 + off],
+                        "right": right_arr[j1 + off],
+                        "leftNum": i1 + off + 1,
+                        "rightNum": j1 + off + 1,
+                    }
+                )
+            blocks.append(
+                {
+                    "id": block_id,
+                    "type": "equal",
+                    "rows": rows,
+                    "leftStart": i1,
+                    "leftEnd": i2,
+                    "rightStart": j1,
+                    "rightEnd": j2,
+                    "leftText": "\n".join(left_arr[i1:i2]),
+                    "rightText": "\n".join(right_arr[j1:j2]),
+                }
+            )
+            block_id += 1
+            continue
+
+        if tag == "replace":
+            l_len = i2 - i1
+            r_len = j2 - j1
+            paired = min(l_len, r_len)
+            stats["changed"] += paired
+            if l_len > paired:
+                stats["removed"] += l_len - paired
+            if r_len > paired:
+                stats["added"] += r_len - paired
+            for off in range(max(l_len, r_len)):
+                has_l = off < l_len
+                has_r = off < r_len
+                row_type = "replace" if (has_l and has_r) else ("delete" if has_l else "insert")
+                rows.append(
+                    {
+                        "type": row_type,
+                        "left": left_arr[i1 + off] if has_l else None,
+                        "right": right_arr[j1 + off] if has_r else None,
+                        "leftNum": (i1 + off + 1) if has_l else None,
+                        "rightNum": (j1 + off + 1) if has_r else None,
+                    }
+                )
+        elif tag == "delete":
+            stats["removed"] += i2 - i1
+            for off in range(i2 - i1):
+                rows.append(
+                    {
+                        "type": "delete",
+                        "left": left_arr[i1 + off],
+                        "right": None,
+                        "leftNum": i1 + off + 1,
+                        "rightNum": None,
+                    }
+                )
+        elif tag == "insert":
+            stats["added"] += j2 - j1
+            for off in range(j2 - j1):
+                rows.append(
+                    {
+                        "type": "insert",
+                        "left": None,
+                        "right": right_arr[j1 + off],
+                        "leftNum": None,
+                        "rightNum": j1 + off + 1,
+                    }
+                )
+
+        blocks.append(
+            {
+                "id": block_id,
+                "type": "diff",
+                "rows": rows,
+                "leftStart": i1,
+                "leftEnd": i2,
+                "rightStart": j1,
+                "rightEnd": j2,
+                "leftText": "\n".join(left_arr[i1:i2]),
+                "rightText": "\n".join(right_arr[j1:j2]),
+            }
+        )
+        block_id += 1
+
+    identical = left_arr == right_arr
+    return {
+        "identical": identical,
+        "stats": stats,
+        "blocks": blocks,
+    }
+
+
+def update_item_metadata(
+    item_id: str,
+    artist: str | None = None,
+    title: str | None = None,
+    year: str | None = None,
+    track_titles: dict[int, str] | None = None,
+) -> dict:
+    """Actualiza artista, título, año y títulos de pistas de un ítem existente."""
+    item = get_raw_item(item_id)
+    if item is None:
+        raise KeyError(f"Ítem no encontrado: {item_id}")
+
+    if artist is not None and artist.strip():
+        item["artist"] = artist.strip()
+    if title is not None and title.strip():
+        item["title"] = title.strip()
+        if item.get("type") == "song" and item.get("tracks"):
+            item["tracks"][0]["title"] = item["title"]
+    if year is not None:
+        cleaned_year = year.strip()
+        item["year"] = cleaned_year or None
+
+    if track_titles:
+        for t in item.get("tracks") or []:
+            num = t.get("number")
+            if num in track_titles and str(track_titles[num]).strip():
+                t["title"] = str(track_titles[num]).strip()
+
+    save_item(item)
+    return get_item(item_id)
+
+
+def save_uploaded_cover(
+    item_id: str,
+    content: bytes,
+    content_type: str = "",
+    filename: str = "",
+) -> dict:
+    """Guarda una imagen subida por el usuario como nueva portada del ítem."""
+    item = get_raw_item(item_id)
+    if item is None:
+        raise KeyError(f"Ítem no encontrado: {item_id}")
+
+    if not content or len(content) < 64:
+        raise ValueError("El archivo de imagen está vacío o es demasiado pequeño.")
+    if len(content) > MAX_COVER_BYTES:
+        raise ValueError("La imagen supera el límite de 15 MB.")
+
+    ctype = (content_type or "").split(";")[0].strip().lower()
+    ext = CONTENT_TYPE_EXT.get(ctype)
+    if not ext and filename:
+        fext = Path(filename).suffix.lower()
+        if fext == ".jpeg":
+            fext = ".jpg"
+        if fext in (".jpg", ".png", ".webp", ".gif"):
+            ext = fext
+    if not ext:
+        raise ValueError("Formato de imagen no válido (usa PNG, JPG, WEBP o GIF).")
+
+    item_dir = get_item_dir(item_id)
+    item_dir.mkdir(parents=True, exist_ok=True)
+    for existing in item_dir.glob("cover.*"):
+        existing.unlink(missing_ok=True)
+
+    cover_name = f"cover{ext}"
+    (item_dir / cover_name).write_bytes(content)
+    item["cover"] = cover_name
+    item["coverUrl"] = None
+    save_item(item)
+    return get_item(item_id)
+
+
+def refresh_item_cover(item_id: str, source: str | None = None) -> dict:
+    """Re-descarga la portada de un ítem desde Spotify/Deezer o Genius."""
+    item = get_raw_item(item_id)
+    if item is None:
+        raise KeyError(f"Ítem no encontrado: {item_id}")
+
+    genius_cover_url = None
+    if item.get("geniusUrl"):
+        html = fetch_html(item["geniusUrl"])
+        if html:
+            if item.get("type") == "album":
+                genius_cover_url = parse_album_page(html, item["geniusUrl"]).get("coverUrl")
+            else:
+                genius_cover_url = parse_song_page(html, item["geniusUrl"]).get("coverUrl")
+
+    preferred_url = resolve_best_cover_url(
+        item.get("artist") or "",
+        item.get("title") or "",
+        kind="album" if item.get("type") == "album" else "song",
+        genius_cover_url=genius_cover_url,
+        source_override=source,
+    )
+    if not preferred_url:
+        raise ValueError("No se encontró una portada disponible para este ítem.")
+
+    item_dir = get_item_dir(item_id)
+    cover_name = download_image(preferred_url, item_dir, stem="cover")
+    if not cover_name and genius_cover_url and genius_cover_url != preferred_url:
+        cover_name = download_image(genius_cover_url, item_dir, stem="cover")
+        preferred_url = genius_cover_url
+
+    if not cover_name:
+        raise ValueError("No se pudo descargar la imagen de portada.")
+
+    item["cover"] = cover_name
+    item["coverUrl"] = preferred_url
+    save_item(item)
+    return get_item(item_id)
+
+
+def update_track_lyrics(item_id: str, track_number: int, raw_text: str) -> dict:
+    """Guarda la letra editada como principal conservando timestamps y snapshot de Genius."""
+    item = get_raw_item(item_id)
+    if item is None:
+        raise KeyError(f"Ítem no encontrado: {item_id}")
+
+    track = next((t for t in item.get("tracks") or [] if t.get("number") == track_number), None)
+    if track is None:
+        raise LookupError(f"Pista {track_number} no encontrada.")
+
+    old_lines = track.get("lines") or []
+    if "geniusLines" not in track and old_lines:
+        track["geniusLines"] = _strip_timestamps(old_lines)
+
+    parsed_new = parse_lyrics_to_lines(raw_text or "")
+    track["lines"] = preserve_timestamps_on_edit(old_lines, parsed_new)
+    save_item(item)
+    return get_item(item_id)
+
+
+def get_track_genius_diff(item_id: str, track_number: int) -> dict:
+    """Devuelve el comparador lado a lado entre la letra actual y el snapshot de Genius."""
+    item = get_raw_item(item_id)
+    if item is None:
+        raise KeyError(f"Ítem no encontrado: {item_id}")
+
+    track = next((t for t in item.get("tracks") or [] if t.get("number") == track_number), None)
+    if track is None:
+        raise LookupError(f"Pista {track_number} no encontrada.")
+
+    local_lines = track.get("lines") or []
+    genius_lines = track.get("geniusLines")
+    has_snapshot = isinstance(genius_lines, list)
+    effective_genius = genius_lines if has_snapshot else _strip_timestamps(local_lines)
+
+    return {
+        "itemId": item_id,
+        "trackNumber": track_number,
+        "trackTitle": track.get("title") or "",
+        "geniusUrl": track.get("geniusUrl"),
+        "hasGeniusSnapshot": has_snapshot,
+        "localText": lines_to_raw_text(local_lines),
+        "geniusText": lines_to_raw_text(effective_genius),
+        "diff": compute_lyrics_diff(local_lines, effective_genius),
+    }
+
+
+def refresh_track_genius_lyrics(item_id: str, track_number: int) -> dict:
+    """Consulta la letra actual en Genius para compararla sin sobrescribir la letra local."""
+    item = get_raw_item(item_id)
+    if item is None:
+        raise KeyError(f"Ítem no encontrado: {item_id}")
+
+    track = next((t for t in item.get("tracks") or [] if t.get("number") == track_number), None)
+    if track is None:
+        raise LookupError(f"Pista {track_number} no encontrada.")
+
+    t_url = track.get("geniusUrl")
+    raw_lyrics = ""
+    if t_url:
+        html = fetch_html(t_url)
+        if html:
+            raw_lyrics = parse_html_to_lyrics(html)
+
+    if not raw_lyrics or raw_lyrics.startswith("Error:"):
+        html, matched_url = try_urls_with_match(
+            build_genius_urls(item.get("artist") or "", track.get("title") or "")
+        )
+        if html:
+            raw_lyrics = parse_html_to_lyrics(html)
+            t_url = matched_url
+
+    genius_lines = parse_lyrics_to_lines(raw_lyrics)
+    if not genius_lines:
+        raise ValueError("No se pudo obtener la letra desde Genius para esta pista.")
+
+    track["geniusUrl"] = t_url
+    track["geniusLines"] = _strip_timestamps(genius_lines)
+    save_item(item)
+    return get_track_genius_diff(item_id, track_number)
+
+
+def revert_track_to_genius(item_id: str, track_number: int) -> dict:
+    """Restaura la letra de Genius en la pista conservando marcas de tiempo si existen."""
+    item = get_raw_item(item_id)
+    if item is None:
+        raise KeyError(f"Ítem no encontrado: {item_id}")
+
+    track = next((t for t in item.get("tracks") or [] if t.get("number") == track_number), None)
+    if track is None:
+        raise LookupError(f"Pista {track_number} no encontrada.")
+
+    genius_lines = track.get("geniusLines")
+    if not isinstance(genius_lines, list) or not genius_lines:
+        raise ValueError("No hay copia guardada de Genius para restaurar. Consulta Genius primero.")
+
+    old_lines = track.get("lines") or []
+    track["lines"] = preserve_timestamps_on_edit(old_lines, genius_lines)
     save_item(item)
     return get_item(item_id)

@@ -13,6 +13,7 @@ export const appState = {
   searchQuery: "",
   modalOpen: false,
   lastNonSettingsHash: "#/",
+  lastNonEditorHash: "#/",
 };
 
 export function parseRoute(hash = window.location.hash) {
@@ -20,6 +21,17 @@ export function parseRoute(hash = window.location.hash) {
   const parts = cleaned.split("/").filter(Boolean);
   if (parts[0] === "settings") {
     return { view: "settings" };
+  }
+  if (parts[0] === "edit" && parts[1]) {
+    const itemId = decodeURIComponent(parts[1]);
+    let trackNumber = null;
+    if (parts[2] === "track" && parts[3]) {
+      const parsed = Number.parseInt(parts[3], 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        trackNumber = parsed;
+      }
+    }
+    return { view: "editor", itemId, trackNumber };
   }
   if (parts[0] === "item" && parts[1]) {
     const itemId = decodeURIComponent(parts[1]);
@@ -50,6 +62,26 @@ export function navigateToSettings() {
 export function navigateBackFromSettings() {
   const target = appState.lastNonSettingsHash;
   window.location.hash = target && !target.startsWith("#/settings") ? target : "#/";
+}
+
+export function navigateToEditor(itemId, trackNumber = null) {
+  const cur = window.location.hash || "#/";
+  if (!cur.startsWith("#/edit")) {
+    appState.lastNonEditorHash = cur;
+  }
+  const base = `#/edit/${encodeURIComponent(itemId)}`;
+  window.location.hash = trackNumber ? `${base}/track/${trackNumber}` : base;
+}
+
+export function navigateBackFromEditor(itemId) {
+  const target = appState.lastNonEditorHash;
+  if (target && !target.startsWith("#/edit")) {
+    window.location.hash = target;
+  } else if (itemId) {
+    window.location.hash = `#/item/${encodeURIComponent(itemId)}`;
+  } else {
+    window.location.hash = "#/";
+  }
 }
 
 export function navigateToItem(itemId, trackNumber = null) {

@@ -185,9 +185,10 @@ def resolve_best_cover_url(
     kind: str = "album",
     spotify_url: str | None = None,
     genius_cover_url: str | None = None,
+    source_override: str | None = None,
 ) -> str | None:
     """Resuelve la mejor portada según la fuente configurada (auto/spotify/deezer/genius)."""
-    source = (load_settings().get("audio") or {}).get("coverSource") or "auto"
+    source = source_override or (load_settings().get("audio") or {}).get("coverSource") or "auto"
 
     if source == "genius":
         return genius_cover_url

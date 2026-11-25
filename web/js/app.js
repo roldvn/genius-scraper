@@ -6,11 +6,13 @@ import {
   submitSync,
 } from "./api.js";
 import { openAddModal } from "./add-modal.js";
+import { mountEditor } from "./editor.js";
 import { mountLibrary } from "./library.js";
 import { mountPlayer } from "./player.js";
 import { mountSettings } from "./settings.js";
 import {
   appState,
+  navigateBackFromEditor,
   navigateBackFromSettings,
   navigateToLibrary,
   navigateToSettings,
@@ -173,10 +175,25 @@ async function renderRoute() {
     return;
   }
 
+  if (route.view === "editor") {
+    if (currentView) {
+      currentView.unmount();
+      currentView = null;
+    }
+    document.title = "Editar — Fonoteca";
+    currentView = mountEditor(appRoot, route.itemId, route.trackNumber, {
+      onBack: navigateBackFromEditor,
+      async onItemChanged() {
+        await refreshLibraryData();
+      },
+    });
+    return;
+  }
+
   if (route.view === "player") {
     if (
       currentView &&
-      typeof currentView.getItemId === "function" &&
+      currentView.viewName === "player" &&
       currentView.getItemId() === route.itemId
     ) {
       return;
