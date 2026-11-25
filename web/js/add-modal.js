@@ -1,10 +1,28 @@
-import { searchGenius, submitAddAlbum, submitAddSong } from "./api.js";
+import {
+  searchGenius,
+  submitAddAlbum,
+  submitAddSong,
+  submitImportUrl,
+  uploadLocalAudio,
+} from "./api.js";
 import { icon } from "./icons.js";
 import { appState, navigateToItem } from "./state.js";
 
+function detectSourceBadge(url) {
+  const u = (url || "").toLowerCase();
+  if (!u.trim()) return "";
+  if (u.includes("open.spotify.com")) return "Spotify detectado";
+  if (u.includes("soundcloud.com")) return "SoundCloud detectado";
+  if (u.includes("youtube.com") || u.includes("youtu.be")) return "YouTube detectado";
+  if (u.includes("genius.com/albums/")) return "Álbum de Genius detectado";
+  if (u.includes("genius.com/")) return "Canción de Genius detectada";
+  if (u.startsWith("http://") || u.startsWith("https://")) return "Enlace multimedia";
+  return "";
+}
+
 export function openAddModal(modalRoot, { onJobSubmitted }) {
   appState.modalOpen = true;
-  let activeTab = "search"; // "search" | "manual"
+  let activeTab = "search"; // "search" | "url" | "local"
   let searchFilter = "all";
   let searchTimer = null;
   let activeJobId = null;
@@ -37,17 +55,23 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   tabSearch.type = "button";
   tabSearch.className = "modal-tab is-active";
   tabSearch.textContent = "Buscar en Genius";
-  const tabManual = document.createElement("button");
-  tabManual.type = "button";
-  tabManual.className = "modal-tab";
-  tabManual.textContent = "URL o Manual";
+  const tabUrl = document.createElement("button");
+  tabUrl.type = "button";
+  tabUrl.className = "modal-tab";
+  tabUrl.textContent = "URL / Streaming";
+  const tabLocal = document.createElement("button");
+  tabLocal.type = "button";
+  tabLocal.className = "modal-tab";
+  tabLocal.textContent = "Audio local";
+
   tabs.appendChild(tabSearch);
-  tabs.appendChild(tabManual);
+  tabs.appendChild(tabUrl);
+  tabs.appendChild(tabLocal);
 
   const body = document.createElement("div");
   body.className = "modal-body";
 
-  // --- Tab 1: Search ---
+  // --- Tab 1: Genius Search ---
   const searchPane = document.createElement("div");
   searchPane.className = "field-group";
   searchPane.style.gap = "12px";
@@ -88,22 +112,31 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   searchPane.appendChild(searchBarRow);
   searchPane.appendChild(resultsBox);
 
-  // --- Tab 2: Manual / URL ---
-  const manualPane = document.createElement("form");
-  manualPane.className = "field-group";
-  manualPane.style.gap = "12px";
-  manualPane.hidden = true;
+  // --- Tab 2: URL / Streaming (Spotify, SoundCloud, YouTube, Genius or Manual) ---
+  const urlPane = document.createElement("form");
+  urlPane.className = "field-group";
+  urlPane.style.gap = "12px";
+  urlPane.hidden = true;
 
-  const urlGroup = document.createElement("div");
-  urlGroup.className = "field-group";
+  const urlHeaderRow = document.createElement("div");
+  urlHeaderRow.className = "secret-row";
   const urlLbl = document.createElement("label");
   urlLbl.className = "field-label";
-  urlLbl.textContent = "URL de Genius (opcional si rellenas artista y título)";
+  urlLbl.textContent = "URL (Spotify, SoundCloud, YouTube o Genius)";
+  const sourcePill = document.createElement("span");
+  sourcePill.className = "secret-badge";
+  sourcePill.hidden = true;
+  urlHeaderRow.appendChild(urlLbl);
+  urlHeaderRow.appendChild(sourcePill);
+
   const urlInput = document.createElement("input");
   urlInput.type = "url";
   urlInput.className = "field-input";
-  urlInput.placeholder = "https://genius.com/albums/... o https://genius.com/...-lyrics";
-  urlGroup.appendChild(urlLbl);
+  urlInput.placeholder = "https://open.spotify.com/..., https://soundcloud.com/..., https://genius.com/...";
+
+  const urlGroup = document.createElement("div");
+  urlGroup.className = "field-group";
+  urlGroup.appendChild(urlHeaderRow);
   urlGroup.appendChild(urlInput);
 
   const rowFields = document.createElement("div");
@@ -113,7 +146,7 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   typeGroup.className = "field-group";
   const typeLbl = document.createElement("label");
   typeLbl.className = "field-label";
-  typeLbl.textContent = "Tipo";
+  typeLbl.textContent = "Tipo (si no usas URL)";
   const manualType = document.createElement("select");
   manualType.className = "field-select";
   [
@@ -132,7 +165,7 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   artistGroup.className = "field-group";
   const artistLbl = document.createElement("label");
   artistLbl.className = "field-label";
-  artistLbl.textContent = "Artista";
+  artistLbl.textContent = "Artista (opcional con URL)";
   const artistInput = document.createElement("input");
   artistInput.type = "text";
   artistInput.className = "field-input";
@@ -147,7 +180,7 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   titleGroup.className = "field-group";
   const titleLbl = document.createElement("label");
   titleLbl.className = "field-label";
-  titleLbl.textContent = "Título";
+  titleLbl.textContent = "Título (opcional con URL)";
   const titleInput = document.createElement("input");
   titleInput.type = "text";
   titleInput.className = "field-input";
@@ -155,34 +188,116 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   titleGroup.appendChild(titleLbl);
   titleGroup.appendChild(titleInput);
 
-  const ytGroup = document.createElement("div");
-  ytGroup.className = "field-group";
-  ytGroup.hidden = true;
-  const ytLbl = document.createElement("label");
-  ytLbl.className = "field-label";
-  ytLbl.textContent = "URL de YouTube (opcional, solo canción)";
-  const ytInput = document.createElement("input");
-  ytInput.type = "url";
-  ytInput.className = "field-input";
-  ytInput.placeholder = "https://www.youtube.com/watch?v=...";
-  ytGroup.appendChild(ytLbl);
-  ytGroup.appendChild(ytInput);
+  const tryGeniusLabel = document.createElement("label");
+  tryGeniusLabel.className = "checkbox-row";
+  const tryGeniusCheck = document.createElement("input");
+  tryGeniusCheck.type = "checkbox";
+  tryGeniusCheck.checked = true;
+  const tgCopy = document.createElement("div");
+  const tgTitle = document.createElement("div");
+  tgTitle.className = "checkbox-title";
+  tgTitle.textContent = "Buscar letra en Genius primero";
+  const tgHint = document.createElement("div");
+  tgHint.className = "checkbox-hint";
+  tgHint.textContent = "Si no existe letra en Genius y Whisper está activo, se generará una transcripción borrador.";
+  tgCopy.appendChild(tgTitle);
+  tgCopy.appendChild(tgHint);
+  tryGeniusLabel.appendChild(tryGeniusCheck);
+  tryGeniusLabel.appendChild(tgCopy);
 
-  const manualFooter = document.createElement("div");
-  manualFooter.className = "modal-footer";
-  const submitManualBtn = document.createElement("button");
-  submitManualBtn.type = "submit";
-  submitManualBtn.className = "primary-btn";
-  submitManualBtn.textContent = "Importar";
-  manualFooter.appendChild(submitManualBtn);
+  const urlFooter = document.createElement("div");
+  urlFooter.className = "modal-footer";
+  const submitUrlBtn = document.createElement("button");
+  submitUrlBtn.type = "submit";
+  submitUrlBtn.className = "primary-btn";
+  submitUrlBtn.appendChild(icon("link", 15));
+  submitUrlBtn.appendChild(document.createTextNode("Importar"));
+  urlFooter.appendChild(submitUrlBtn);
 
-  manualPane.appendChild(urlGroup);
-  manualPane.appendChild(rowFields);
-  manualPane.appendChild(titleGroup);
-  manualPane.appendChild(ytGroup);
-  manualPane.appendChild(manualFooter);
+  urlPane.appendChild(urlGroup);
+  urlPane.appendChild(rowFields);
+  urlPane.appendChild(titleGroup);
+  urlPane.appendChild(tryGeniusLabel);
+  urlPane.appendChild(urlFooter);
 
-  // --- Shared Sync Toggle ---
+  // --- Tab 3: Local Audio Upload ---
+  const localPane = document.createElement("form");
+  localPane.className = "field-group";
+  localPane.style.gap = "12px";
+  localPane.hidden = true;
+
+  const audioFileGroup = document.createElement("div");
+  audioFileGroup.className = "field-group";
+  const audioFileLbl = document.createElement("label");
+  audioFileLbl.className = "field-label";
+  audioFileLbl.textContent = "Archivo de audio (MP3, M4A, WAV, FLAC, OGG)";
+  const audioFileInput = document.createElement("input");
+  audioFileInput.type = "file";
+  audioFileInput.className = "field-input";
+  audioFileInput.accept = ".mp3,.m4a,.wav,.flac,.ogg,.opus,.webm,audio/*";
+  audioFileInput.required = true;
+  audioFileGroup.appendChild(audioFileLbl);
+  audioFileGroup.appendChild(audioFileInput);
+
+  const localRow = document.createElement("div");
+  localRow.className = "field-row";
+  const localArtistInp = document.createElement("input");
+  localArtistInp.type = "text";
+  localArtistInp.className = "field-input";
+  localArtistInp.placeholder = "Artista";
+  localArtistInp.required = true;
+  const localTitleInp = document.createElement("input");
+  localTitleInp.type = "text";
+  localTitleInp.className = "field-input";
+  localTitleInp.placeholder = "Título de la canción";
+  localTitleInp.required = true;
+
+  const laGroup = document.createElement("div");
+  laGroup.className = "field-group";
+  const laLbl = document.createElement("label");
+  laLbl.className = "field-label";
+  laLbl.textContent = "Artista";
+  laGroup.appendChild(laLbl);
+  laGroup.appendChild(localArtistInp);
+
+  const ltGroup = document.createElement("div");
+  ltGroup.className = "field-group";
+  const ltLbl = document.createElement("label");
+  ltLbl.className = "field-label";
+  ltLbl.textContent = "Título";
+  ltGroup.appendChild(ltLbl);
+  ltGroup.appendChild(localTitleInp);
+
+  localRow.appendChild(laGroup);
+  localRow.appendChild(ltGroup);
+
+  const localCoverGroup = document.createElement("div");
+  localCoverGroup.className = "field-group";
+  const localCoverLbl = document.createElement("label");
+  localCoverLbl.className = "field-label";
+  localCoverLbl.textContent = "Portada (opcional; si la omites se buscará automáticamente)";
+  const localCoverInput = document.createElement("input");
+  localCoverInput.type = "file";
+  localCoverInput.className = "field-input";
+  localCoverInput.accept = "image/png,image/jpeg,image/webp,image/gif";
+  localCoverGroup.appendChild(localCoverLbl);
+  localCoverGroup.appendChild(localCoverInput);
+
+  const localFooter = document.createElement("div");
+  localFooter.className = "modal-footer";
+  const submitLocalBtn = document.createElement("button");
+  submitLocalBtn.type = "submit";
+  submitLocalBtn.className = "primary-btn";
+  submitLocalBtn.appendChild(icon("fileAudio", 15));
+  submitLocalBtn.appendChild(document.createTextNode("Subir canción"));
+  localFooter.appendChild(submitLocalBtn);
+
+  localPane.appendChild(audioFileGroup);
+  localPane.appendChild(localRow);
+  localPane.appendChild(localCoverGroup);
+  localPane.appendChild(localFooter);
+
+  // --- Shared Sync / Whisper Toggle ---
   const syncLabel = document.createElement("label");
   syncLabel.className = "checkbox-row";
   const syncCheck = document.createElement("input");
@@ -191,12 +306,12 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   const syncCopy = document.createElement("div");
   const syncTitle = document.createElement("div");
   syncTitle.className = "checkbox-title";
-  syncTitle.textContent = "Descargar audio y sincronizar con Whisper";
+  syncTitle.textContent = "Sincronizar / transcribir audio con Whisper";
   const syncHint = document.createElement("div");
   syncHint.className = "checkbox-hint";
   syncHint.textContent = appState.syncReady
-    ? `Motor activo: ${appState.syncProviderLabel || "Whisper"}. Si se desmarca, solo guarda portada y letras.`
-    : "Configura un motor Whisper en Ajustes para habilitar la sincronización automática.";
+    ? `Motor activo: ${appState.syncProviderLabel || "Whisper"}.`
+    : "Configura un motor Whisper en Ajustes para habilitarlo automáticamente.";
   syncCopy.appendChild(syncTitle);
   syncCopy.appendChild(syncHint);
   syncLabel.appendChild(syncCheck);
@@ -208,7 +323,8 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   statusBox.hidden = true;
 
   body.appendChild(searchPane);
-  body.appendChild(manualPane);
+  body.appendChild(urlPane);
+  body.appendChild(localPane);
   body.appendChild(syncLabel);
   body.appendChild(statusBox);
 
@@ -234,7 +350,6 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
     }
   }
   document.addEventListener("keydown", onKeyDown);
-
   closeBtn.addEventListener("click", close);
   backdrop.addEventListener("click", (e) => {
     if (e.target === backdrop) close();
@@ -243,31 +358,32 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   function switchTab(next) {
     activeTab = next;
     tabSearch.classList.toggle("is-active", next === "search");
-    tabManual.classList.toggle("is-active", next === "manual");
+    tabUrl.classList.toggle("is-active", next === "url");
+    tabLocal.classList.toggle("is-active", next === "local");
     searchPane.hidden = next !== "search";
-    manualPane.hidden = next !== "manual";
-    if (next === "search") {
-      queryInput.focus();
-    } else {
-      urlInput.focus();
-    }
+    urlPane.hidden = next !== "url";
+    localPane.hidden = next !== "local";
+    if (next === "search") queryInput.focus();
+    else if (next === "url") urlInput.focus();
+    else localArtistInp.focus();
   }
 
   tabSearch.addEventListener("click", () => switchTab("search"));
-  tabManual.addEventListener("click", () => switchTab("manual"));
+  tabUrl.addEventListener("click", () => switchTab("url"));
+  tabLocal.addEventListener("click", () => switchTab("local"));
 
   urlInput.addEventListener("input", () => {
-    const val = urlInput.value.toLowerCase();
-    if (val.includes("genius.com/albums/")) {
-      manualType.value = "album";
-    } else if (val.includes("genius.com/") && val.includes("-lyrics")) {
-      manualType.value = "song";
-    }
-    ytGroup.hidden = manualType.value !== "song";
+    const badge = detectSourceBadge(urlInput.value);
+    sourcePill.hidden = !badge;
+    sourcePill.textContent = badge;
+    if (badge) sourcePill.classList.add("is-ok");
   });
 
-  manualType.addEventListener("change", () => {
-    ytGroup.hidden = manualType.value !== "song";
+  audioFileInput.addEventListener("change", () => {
+    const file = audioFileInput.files?.[0];
+    if (file && !localTitleInp.value.trim()) {
+      localTitleInp.value = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
+    }
   });
 
   function showStatus(msg, mode = "running", itemId = null) {
@@ -294,7 +410,7 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
     }
   }
 
-  async function triggerImport(kind, payload) {
+  async function triggerGeniusImport(kind, payload) {
     try {
       showStatus("Enviando trabajo...", "running");
       const resp =
@@ -329,7 +445,7 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
         const none = document.createElement("div");
         none.style.color = "var(--muted)";
         none.style.fontSize = "0.86rem";
-        none.textContent = "Sin resultados en Genius. Prueba la pestaña URL o Manual.";
+        none.textContent = "Sin resultados en Genius. Prueba la pestaña URL / Streaming o Audio local.";
         resultsBox.appendChild(none);
         return;
       }
@@ -371,7 +487,7 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
         addBtn.className = "search-hit-btn";
         addBtn.textContent = "Añadir";
         addBtn.addEventListener("click", () => {
-          triggerImport(hit.type, {
+          triggerGeniusImport(hit.type, {
             url: hit.url,
             artist: hit.artist,
             title: hit.title,
@@ -404,22 +520,70 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
     if (queryInput.value.trim()) runSearch();
   });
 
-  manualPane.addEventListener("submit", (e) => {
+  urlPane.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const url = urlInput.value.trim() || null;
+    const url = urlInput.value.trim();
     const artist = artistInput.value.trim() || null;
     const title = titleInput.value.trim() || null;
-    const kind = manualType.value;
-    const payload = {
-      url,
+
+    if (url) {
+      try {
+        showStatus("Enviando importación...", "running");
+        const resp = await submitImportUrl({
+          url,
+          artist,
+          title,
+          syncAudio: syncCheck.checked,
+          tryGenius: tryGeniusCheck.checked,
+          transcribeIfMissing: syncCheck.checked,
+        });
+        activeJobId = resp.jobId;
+        showStatus("Importando en segundo plano...", "running");
+        if (onJobSubmitted) onJobSubmitted(resp.job);
+      } catch (err) {
+        showStatus(err.message || "Error al importar URL", "error");
+      }
+      return;
+    }
+
+    triggerGeniusImport(manualType.value, {
       artist,
       title,
       syncAudio: syncCheck.checked,
-    };
-    if (kind === "song" && ytInput.value.trim()) {
-      payload.youtubeUrl = ytInput.value.trim();
+    });
+  });
+
+  localPane.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const audioFile = audioFileInput.files?.[0];
+    if (!audioFile) return;
+
+    submitLocalBtn.disabled = true;
+    showStatus("Subiendo y procesando audio...", "running");
+    try {
+      const form = new FormData();
+      form.append("audio", audioFile);
+      form.append("artist", localArtistInp.value.trim());
+      form.append("title", localTitleInp.value.trim());
+      form.append("transcribe", syncCheck.checked ? "true" : "false");
+      const covFile = localCoverInput.files?.[0];
+      if (covFile) {
+        form.append("cover", covFile);
+      }
+      const res = await uploadLocalAudio(form);
+      if (res.jobId) {
+        activeJobId = res.jobId;
+        showStatus("Audio subido; transcribiendo con Whisper...", "running");
+        if (onJobSubmitted) onJobSubmitted(res.job);
+      } else if (res.item?.id) {
+        if (onJobSubmitted) onJobSubmitted(null);
+        showStatus(`Listo: ${res.item.title}`, "done", res.item.id);
+      }
+    } catch (err) {
+      showStatus(err.message || "Error al subir audio", "error");
+    } finally {
+      submitLocalBtn.disabled = false;
     }
-    triggerImport(kind, payload);
   });
 
   queryInput.focus();

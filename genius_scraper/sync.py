@@ -1163,7 +1163,12 @@ def sync_item_track(
 
     audio_dir = item_dir / "audio"
     sync_cache_dir = item_dir / "sync_cache"
-    mp3_path = audio_dir / f"{track_number:02d}-{slug}.mp3"
+    existing_audio = track.get("audio")
+    existing_path = (item_dir / existing_audio) if existing_audio else None
+    if existing_path and existing_path.is_file() and not force_download and not explicit_url:
+        mp3_path = existing_path
+    else:
+        mp3_path = audio_dir / f"{track_number:02d}-{slug}.mp3"
 
     if progress_cb:
         progress_cb("syncing", f"{step_idx}/{step_total} · Descargando audio: {title}", step_idx, step_total)
@@ -1247,7 +1252,8 @@ def sync_item_track(
             f"{item['confidence']:.2f} | {item['_pass']} | {lyric_short:<36} | {match_short}"
         )
 
-    track["audio"] = f"audio/{track_number:02d}-{slug}.mp3"
+    rel_audio = str(mp3_path.relative_to(item_dir)).replace("\\", "/")
+    track["audio"] = rel_audio
     track["duration"] = round(duration, 3)
     track["lines"] = [
         {
@@ -1325,3 +1331,146 @@ def sync_item_all(
         summary.append(stats)
 
     return summary
+
+
+def _split_words_into_lines(words: list[dict], max_words: int = 12, pause_gap: float = 0.45) -> list[dict]:
+    """Divide una secuencia de palabras de Whisper en versos manejables usando pausas naturales."""
+    if not words:
+        return []
+    groups: list[list[dict]] = [[words[0]]]
+    for w in words[1:]:
+        prev = groups[-1][-1]
+        gap = float(w["start"]) - float(prev["end"])
+        if gap >= pause_gap or len(groups[-1]) >= max_words:
+            groups.append([w])
+        else:
+            groups[-1].append(w)
+
+    lines: list[dict] = []
+    for grp in groups:
+        txt = " ".join(str(x["word"]).strip() for x in grp).strip()
+        if not txt:
+            continue
+        lines.append({
+            "text": txt,
+            "start": round(max(0.0, float(grp[0]["start"])), 3),
+            "end": round(max(float(grp[0]["start"]) + 0.2, float(grp[-1]["end"])), 3),
+        })
+    return lines
+
+
+def whisper_response_to_draft_lines(resp: dict, duration: float) -> list[dict]:
+    """Convierte la salida de Whisper en un borrador de versos con tiempos listos para editar."""
+    segments = resp.get("segments") or []
+    words = extract_words(resp)
+    draft: list[dict] = []
+
+    if segments:
+        for seg in segments:
+            seg_text = (seg.get("text") or "").strip()
+            if not seg_text:
+                continue
+            s_start = max(0.0, float(seg.get("start", 0.0)))
+            s_end = min(duration, max(s_start + 0.2, float(seg.get("end", s_start + 1.0))))
+            seg_words = [
+                w for w in words
+                if w["start"] >= s_start - 0.15 and w["end"] <= s_end + 0.15
+            ]
+            if len(seg_text.split()) > 14 and len(seg_words) >= 6:
+                for chunk in _split_words_into_lines(seg_words):
+                    draft.append(chunk)
+            else:
+                draft.append({
+                    "text": seg_text,
+                    "start": round(s_start, 3),
+                    "end": round(s_end, 3),
+                })
+    elif words:
+        draft.extend(_split_words_into_lines(words))
+
+    out: list[dict] = []
+    prev_start = -0.15
+    for idx, item in enumerate(draft):
+        st = max(0.0, float(item["start"]))
+        if st < prev_start + 0.12:
+            st = prev_start + 0.12
+        st = min(st, max(0.0, duration - 0.2))
+        en = min(duration, max(st + 0.2, float(item["end"])))
+        prev_start = st
+        out.append({
+            "text": item["text"],
+            "section": "Transcripción" if idx == 0 else "Transcripción",
+            "sectionStart": idx == 0,
+            "start": round(st, 3),
+            "end": round(en, 3),
+            "confidence": 0.85,
+        })
+    return out
+
+
+def transcribe_item_track_draft(
+    item_id: str,
+    track_number: int,
+    explicit_url: str | None = None,
+    force_transcribe: bool = False,
+    progress_cb: ProgressCallback | None = None,
+) -> dict:
+    """Transcribe con Whisper una pista sin letra previa y guarda versos con tiempos."""
+    item_dir = ITEMS_DIR / item_id
+    meta_path = item_dir / "meta.json"
+    if not meta_path.exists():
+        raise FileNotFoundError(f"No existe el ítem '{item_id}' en la biblioteca.")
+
+    item_data = json.loads(meta_path.read_text(encoding="utf-8"))
+    track = next((t for t in item_data.get("tracks", []) if t.get("number") == track_number), None)
+    if not track:
+        raise ValueError(f"No existe la pista {track_number} en '{item_id}'.")
+
+    settings = load_settings()
+    ready, provider_label, reason = is_transcription_configured(settings)
+    if not ready:
+        raise RuntimeError(reason)
+
+    artist = item_data.get("artist", "")
+    album_title = item_data.get("title", "") if item_data.get("type") == "album" else ""
+    title = track["title"]
+    slug = sanitize_name(title) or f"track-{track_number}"
+    audio_quality = (settings.get("audio") or {}).get("quality") or "192K"
+    pref_lang = (settings.get("whisper") or {}).get("language") or "auto"
+    forced_language = None if pref_lang == "auto" else pref_lang
+
+    existing_audio = track.get("audio")
+    existing_path = (item_dir / existing_audio) if existing_audio else None
+    if existing_path and existing_path.is_file() and not explicit_url:
+        mp3_path = existing_path
+    else:
+        mp3_path = item_dir / "audio" / f"{track_number:02d}-{slug}.mp3"
+
+    if not mp3_path.is_file() or explicit_url:
+        if progress_cb:
+            progress_cb("syncing", f"Descargando audio: {title}", 1, 2)
+        url = explicit_url or search_youtube_url(artist, album_title, title)["resolved_url"]
+        download_audio(url, mp3_path, force=bool(explicit_url), quality=audio_quality)
+
+    duration = probe_duration(mp3_path)
+    if progress_cb:
+        progress_cb("transcribing", f"Transcribiendo ({provider_label}): {title}", 2, 2)
+
+    sync_cache_dir = item_dir / "sync_cache"
+    mp3_16k = sync_cache_dir / f"{track_number:02d}-{slug}-16k.mp3"
+    prepare_16k_mp3(mp3_path, mp3_16k)
+
+    draft_json_path = sync_cache_dir / f"{track_number:02d}-{slug}-draft.json"
+    if draft_json_path.exists() and not force_transcribe:
+        resp = json.loads(draft_json_path.read_text(encoding="utf-8"))
+    else:
+        resp = transcribe_audio(mp3_16k, prompt="", language=forced_language, settings=settings)
+        sync_cache_dir.mkdir(parents=True, exist_ok=True)
+        draft_json_path.write_text(json.dumps(resp, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    draft_lines = whisper_response_to_draft_lines(resp, duration)
+    track["audio"] = str(mp3_path.relative_to(item_dir)).replace("\\", "/")
+    track["duration"] = round(duration, 3)
+    track["lines"] = draft_lines
+    _atomic_write_json(meta_path, item_data)
+    return item_data

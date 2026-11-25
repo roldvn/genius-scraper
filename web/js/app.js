@@ -10,10 +10,12 @@ import { mountEditor } from "./editor.js";
 import { mountLibrary } from "./library.js";
 import { mountPlayer } from "./player.js";
 import { mountSettings } from "./settings.js";
+import { mountTranscribe } from "./transcribe.js";
 import {
   appState,
   navigateBackFromEditor,
   navigateBackFromSettings,
+  navigateBackFromTranscribe,
   navigateToLibrary,
   navigateToSettings,
   parseRoute,
@@ -171,6 +173,24 @@ async function renderRoute() {
     currentView = mountSettings(appRoot, {
       onBack: navigateBackFromSettings,
       onSaved: handleSettingsSaved,
+    });
+    return;
+  }
+
+  if (route.view === "transcribe") {
+    if (currentView) {
+      currentView.unmount();
+      currentView = null;
+    }
+    document.title = "Transcribir — Fonoteca";
+    currentView = mountTranscribe(appRoot, route.itemId, route.trackNumber, {
+      onBack: navigateBackFromTranscribe,
+      onJobStarted() {
+        startPollingJobs();
+      },
+      async onSaved() {
+        await refreshLibraryData();
+      },
     });
     return;
   }

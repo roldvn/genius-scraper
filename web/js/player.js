@@ -4,6 +4,7 @@ import {
   createCoverElement,
   navigateToEditor,
   navigateToLibrary,
+  navigateToTranscribe,
 } from "./state.js";
 
 const VOLUME_STORAGE_KEY = "fonoteca_volume";
@@ -623,11 +624,25 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
 
       const meta = document.createElement("div");
       meta.className = "ready-meta";
-      meta.textContent = "Letra no disponible para esta pista.";
+      meta.textContent = track.audioSrc
+        ? "Audio listo · Aún no hay letra para esta pista."
+        : "Letra no disponible para esta pista.";
 
       content.appendChild(ghost);
       content.appendChild(title);
       content.appendChild(meta);
+
+      const studioBtn = document.createElement("button");
+      studioBtn.type = "button";
+      studioBtn.className = "ready-sync-cta";
+      studioBtn.appendChild(icon("mic", 14));
+      studioBtn.appendChild(document.createTextNode("Abrir Estudio de transcripción"));
+      studioBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        navigateToTranscribe(item.id, track.number);
+      });
+      content.appendChild(studioBtn);
+
       ready.appendChild(content);
       stageInner.appendChild(ready);
       stage.scrollTop = 0;
