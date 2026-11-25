@@ -1,0 +1,71 @@
+export const appState = {
+  items: [],
+  groqConfigured: false,
+  jobs: [],
+  filterType: "all", // "all" | "album" | "song"
+  searchQuery: "",
+  modalOpen: false,
+};
+
+export function parseRoute(hash = window.location.hash) {
+  const cleaned = (hash || "#/").replace(/^#/, "");
+  const parts = cleaned.split("/").filter(Boolean);
+  if (parts[0] === "item" && parts[1]) {
+    const itemId = decodeURIComponent(parts[1]);
+    let trackNumber = null;
+    if (parts[2] === "track" && parts[3]) {
+      const parsed = Number.parseInt(parts[3], 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        trackNumber = parsed;
+      }
+    }
+    return { view: "player", itemId, trackNumber };
+  }
+  return { view: "library" };
+}
+
+export function navigateToLibrary() {
+  window.location.hash = "#/";
+}
+
+export function navigateToItem(itemId, trackNumber = null) {
+  const base = `#/item/${encodeURIComponent(itemId)}`;
+  window.location.hash = trackNumber ? `${base}/track/${trackNumber}` : base;
+}
+
+export function getInitials(artist, title) {
+  const text = `${artist || ""} ${title || ""}`.trim();
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return (words[0][0] + words[1][0]).toUpperCase();
+  }
+  return (text.slice(0, 2) || "♪").toUpperCase();
+}
+
+export function createCoverElement(item, altText = "") {
+  const makeFallback = () => {
+    const fb = document.createElement("div");
+    fb.className = "cover-fallback";
+    const span = document.createElement("span");
+    span.className = "cover-fallback-initials";
+    span.textContent = getInitials(item.artist, item.title);
+    fb.appendChild(span);
+    return fb;
+  };
+
+  if (!item.coverSrc) {
+    return makeFallback();
+  }
+
+  const img = document.createElement("img");
+  img.src = item.coverSrc;
+  img.alt = altText || `${item.artist} — ${item.title}`;
+  img.loading = "lazy";
+  img.addEventListener("error", () => {
+    const fb = makeFallback();
+    if (img.parentNode) {
+      img.replaceWith(fb);
+    }
+  });
+  return img;
+}

@@ -1,0 +1,230 @@
+import argparse
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from genius_scraper.client import search_genius
+from genius_scraper.jobs import job_manager
+from genius_scraper.library import (
+    add_album,
+    add_song,
+    delete_item,
+    get_item,
+    list_items,
+    migrate_legacy_angel_mercado,
+    resolve_media_path,
+    validate_item_id,
+)
+from genius_scraper.sync import is_groq_configured, sync_item_all, sync_item_track
+
+BASE_DIR = Path(__file__).resolve().parent
+WEB_DIR = BASE_DIR / "web"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    migrate_legacy_angel_mercado(fetch_cover=False)
+    yield
+
+
+app = FastAPI(title="Genius Scraper — Biblioteca", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+
+class AddAlbumRequest(BaseModel):
+    url: str | None = None
+    artist: str | None = None
+    title: str | None = None
+    syncAudio: bool = False
+
+
+class AddSongRequest(BaseModel):
+    url: str | None = None
+    artist: str | None = None
+    title: str | None = None
+    youtubeUrl: str | None = None
+    syncAudio: bool = False
+
+
+class SyncItemRequest(BaseModel):
+    trackNumber: int | None = None
+    youtubeUrl: str | None = None
+    onlyUnsynced: bool = False
+    forceDownload: bool = False
+    forceTranscribe: bool = False
+
+
+@app.get("/", include_in_schema=False)
+def serve_index() -> FileResponse:
+    return FileResponse(WEB_DIR / "index.html")
+
+
+@app.get("/media/{item_id}/{filepath:path}", include_in_schema=False)
+def serve_media(item_id: str, filepath: str) -> FileResponse:
+    resolved = resolve_media_path(item_id, filepath)
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="Archivo multimedia no encontrado.")
+    return FileResponse(resolved)
+
+
+@app.get("/api/library")
+def api_library() -> dict:
+    return {
+        "items": list_items(),
+        "groqConfigured": is_groq_configured(),
+    }
+
+
+@app.get("/api/items/{item_id}")
+def api_get_item(item_id: str) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    item = get_item(item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Ítem no encontrado.")
+    return item
+
+
+@app.delete("/api/items/{item_id}")
+def api_delete_item(item_id: str) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    deleted = delete_item(item_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Ítem no encontrado.")
+    return {"deleted": True, "id": item_id}
+
+
+@app.get("/api/search")
+def api_search(
+    q: str = Query("", min_length=1),
+    type: str = Query("all", pattern="^(all|album|song)$"),
+) -> dict:
+    return {"results": search_genius(q, kind=type, limit=12)}
+
+
+@app.post("/api/items/album", status_code=202)
+def api_add_album(body: AddAlbumRequest) -> dict:
+    if not body.url and not (body.artist and body.title) and not body.title:
+        raise HTTPException(status_code=400, detail="Indica una URL de Genius o artista y título.")
+
+    label = body.title or body.url or "Álbum"
+    if body.artist and body.title:
+        label = f"{body.artist} — {body.title}"
+
+    def _task(progress_cb):
+        return add_album(
+            url=body.url,
+            artist=body.artist,
+            title=body.title,
+            sync_audio=body.syncAudio,
+            progress_cb=progress_cb,
+        )
+
+    job = job_manager.submit("add_album", label, _task)
+    return {"jobId": job["id"], "job": job}
+
+
+@app.post("/api/items/song", status_code=202)
+def api_add_song(body: AddSongRequest) -> dict:
+    if not body.url and not (body.artist and body.title) and not body.title:
+        raise HTTPException(status_code=400, detail="Indica una URL de Genius o artista y título.")
+
+    label = body.title or body.url or "Canción"
+    if body.artist and body.title:
+        label = f"{body.artist} — {body.title}"
+
+    def _task(progress_cb):
+        return add_song(
+            url=body.url,
+            artist=body.artist,
+            title=body.title,
+            youtube_url=body.youtubeUrl,
+            sync_audio=body.syncAudio,
+            progress_cb=progress_cb,
+        )
+
+    job = job_manager.submit("add_song", label, _task)
+    return {"jobId": job["id"], "job": job}
+
+
+@app.post("/api/items/{item_id}/sync", status_code=202)
+def api_sync_item(item_id: str, body: SyncItemRequest) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    item = get_item(item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Ítem no encontrado.")
+
+    if not is_groq_configured():
+        raise HTTPException(status_code=400, detail="Falta GROQ_API_KEY en .env para sincronizar audio.")
+
+    if body.trackNumber is not None:
+        track = next((t for t in item["tracks"] if t.get("number") == body.trackNumber), None)
+        if not track:
+            raise HTTPException(status_code=404, detail=f"Pista {body.trackNumber} no encontrada.")
+        label = f"Sync: {track['title']}"
+
+        def _task(progress_cb):
+            sync_item_track(
+                item_id=item_id,
+                track_number=body.trackNumber,
+                explicit_url=body.youtubeUrl,
+                force_download=body.forceDownload,
+                force_transcribe=body.forceTranscribe,
+                progress_cb=progress_cb,
+            )
+            return {"id": item_id}
+    else:
+        label = f"Sync álbum: {item['title']}"
+
+        def _task(progress_cb):
+            sync_item_all(
+                item_id=item_id,
+                only_unsynced=body.onlyUnsynced,
+                force_download=body.forceDownload,
+                force_transcribe=body.forceTranscribe,
+                progress_cb=progress_cb,
+            )
+            return {"id": item_id}
+
+    job = job_manager.submit("sync", label, _task, item_id=item_id)
+    return {"jobId": job["id"], "job": job}
+
+
+@app.get("/api/jobs")
+def api_list_jobs() -> dict:
+    return {"jobs": job_manager.list_jobs()}
+
+
+@app.get("/api/jobs/{job_id}")
+def api_get_job(job_id: str) -> dict:
+    job = job_manager.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Trabajo no encontrado.")
+    return job
+
+
+def run_server(host: str = "0.0.0.0", port: int = 8001, reload: bool = False) -> None:
+    uvicorn.run("server:app", host=host, port=port, reload=reload)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Inicia el servidor web de la biblioteca.")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8001)
+    parser.add_argument("--reload", action="store_true")
+    args = parser.parse_args()
+    run_server(host=args.host, port=args.port, reload=args.reload)
