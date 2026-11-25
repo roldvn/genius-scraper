@@ -166,9 +166,61 @@
 
 .track-title-row {
   display: grid;
-  grid-template-columns: 36px 1fr;
+  grid-template-columns: 34px 1fr auto;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+}
+
+.track-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.track-mini-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--muted);
+  background: rgba(246, 244, 239, 0.04);
+}
+
+.track-mini-btn:hover {
+  color: var(--ink);
+  background: rgba(246, 244, 239, 0.1);
+}
+
+.track-mini-btn.is-danger:hover {
+  color: #f39a90;
+  background: rgba(224, 93, 79, 0.16);
+}
+
+.danger-card {
+  background: rgba(224, 93, 79, 0.05);
+  border: 1px solid rgba(224, 93, 79, 0.25);
+  border-radius: var(--radius-lg);
+  padding: 20px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.danger-btn {
+  font-size: 0.84rem;
+  font-weight: 600;
+  padding: 9px 16px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(224, 93, 79, 0.45);
+  background: rgba(224, 93, 79, 0.14);
+  color: #f6b0a8;
+}
+
+.danger-btn:hover {
+  background: #d83a2e;
+  border-color: #d83a2e;
+  color: var(--ink);
 }
 
 .track-title-num {

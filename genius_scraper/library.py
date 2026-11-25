@@ -1016,3 +1016,123 @@ def revert_track_to_genius(item_id: str, track_number: int) -> dict:
     track["lines"] = preserve_timestamps_on_edit(old_lines, genius_lines)
     save_item(item)
     return get_item(item_id)
+
+
+def _remove_track_audio_files(item_id: str, track: dict) -> None:
+    """Elimina del disco el MP3 y la caché de Whisper de una pista."""
+    item_dir = get_item_dir(item_id)
+    audio_rel = track.get("audio")
+    if audio_rel:
+        audio_path = resolve_media_path(item_id, audio_rel)
+        if audio_path is not None:
+            audio_path.unlink(missing_ok=True)
+    track_num = int(track.get("number") or 0)
+    sync_cache_dir = item_dir / "sync_cache"
+    if track_num > 0 and sync_cache_dir.is_dir():
+        prefix = f"{track_num:02d}-"
+        for f in sync_cache_dir.iterdir():
+            if f.is_file() and f.name.startswith(prefix):
+                f.unlink(missing_ok=True)
+
+
+def delete_item_cover(item_id: str) -> dict:
+    """Elimina la portada local de un ítem."""
+    item = get_raw_item(item_id)
+    if item is None:
+        raise KeyError(f"Ítem no encontrado: {item_id}")
+
+    item_dir = get_item_dir(item_id)
+    for existing in item_dir.glob("cover.*"):
+        existing.unlink(missing_ok=True)
+    item["cover"] = None
+    item["coverUrl"] = None
+    save_item(item)
+    return get_item(item_id)
+
+
+def delete_track_audio(item_id: str, track_number: int) -> dict:
+    """Elimina el audio y marcas de tiempo de una pista conservando la letra."""
+    item = get_raw_item(item_id)
+    if item is None:
+        raise KeyError(f"Ítem no encontrado: {item_id}")
+
+    track = next((t for t in item.get("tracks") or [] if t.get("number") == track_number), None)
+    if track is None:
+        raise LookupError(f"Pista {track_number} no encontrada.")
+
+    _remove_track_audio_files(item_id, track)
+    track.pop("audio", None)
+    track.pop("duration", None)
+    track["lines"] = _strip_timestamps(track.get("lines") or [])
+    save_item(item)
+    return get_item(item_id)
+
+
+def delete_track_from_item(item_id: str, track_number: int) -> dict:
+    """Elimina una pista de un álbum y renumera las pistas restantes."""
+    item = get_raw_item(item_id)
+    if item is None:
+        raise KeyError(f"Ítem no encontrado: {item_id}")
+
+    tracks = item.get("tracks") or []
+    if len(tracks) <= 1:
+        raise ValueError("No se puede eliminar la única pista; elimina el ítem completo.")
+
+    target = next((t for t in tracks if t.get("number") == track_number), None)
+    if target is None:
+        raise LookupError(f"Pista {track_number} no encontrada.")
+
+    _remove_track_audio_files(item_id, target)
+    remaining = [t for t in tracks if t.get("number") != track_number]
+    for new_num, tr in enumerate(remaining, start=1):
+        tr["number"] = new_num
+    item["tracks"] = remaining
+    save_item(item)
+    return get_item(item_id)
+
+
+def save_track_timed_lines(item_id: str, track_number: int, lines: list[dict]) -> dict:
+    """Guarda versos con tiempos explícitos desde el Estudio de Transcripción."""
+    item = get_raw_item(item_id)
+    if item is None:
+        raise KeyError(f"Ítem no encontrado: {item_id}")
+
+    track = next((t for t in item.get("tracks") or [] if t.get("number") == track_number), None)
+    if track is None:
+        raise LookupError(f"Pista {track_number} no encontrada.")
+
+    old_lines = track.get("lines") or []
+    if "geniusLines" not in track and old_lines:
+        track["geniusLines"] = _strip_timestamps(old_lines)
+
+    cleaned: list[dict] = []
+    prev_sec: str | None = None
+    for idx, raw in enumerate(lines or []):
+        text = str(raw.get("text") or "").strip()
+        if not text:
+            continue
+        sec_raw = raw.get("section")
+        section = str(sec_raw).strip() if sec_raw else None
+        sec_start = bool(raw.get("sectionStart")) or (section is not None and (idx == 0 or section != prev_sec))
+        prev_sec = section
+        entry: dict = {
+            "text": text,
+            "section": section,
+            "sectionStart": sec_start,
+        }
+        st = raw.get("start")
+        en = raw.get("end")
+        if isinstance(st, (int, float)):
+            start_f = round(max(0.0, float(st)), 3)
+            entry["start"] = start_f
+            if isinstance(en, (int, float)):
+                entry["end"] = round(max(start_f + 0.1, float(en)), 3)
+            else:
+                entry["end"] = round(start_f + 2.0, 3)
+            conf = raw.get("confidence")
+            entry["confidence"] = round(float(conf), 3) if isinstance(conf, (int, float)) else 1.0
+        cleaned.append(entry)
+
+    track["lines"] = cleaned
+    save_item(item)
+    return get_item(item_id)

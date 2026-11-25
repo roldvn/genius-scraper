@@ -1,4 +1,8 @@
 import {
+  deleteItem,
+  deleteItemCover,
+  deleteTrack,
+  deleteTrackAudio,
   fetchItem,
   fetchTrackDiff,
   refreshItemCover,
@@ -9,7 +13,12 @@ import {
   uploadItemCover,
 } from "./api.js";
 import { icon } from "./icons.js";
-import { createCoverElement, navigateToItem } from "./state.js";
+import {
+  createCoverElement,
+  navigateToItem,
+  navigateToLibrary,
+  navigateToTranscribe,
+} from "./state.js";
 
 function pad2(n) {
   return String(n).padStart(2, "0");
@@ -62,6 +71,13 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
   savedPill.hidden = true;
   savedPill.textContent = "Guardado";
 
+  const studioBtn = document.createElement("button");
+  studioBtn.type = "button";
+  studioBtn.className = "secondary-btn";
+  studioBtn.appendChild(icon("mic", 14));
+  studioBtn.appendChild(document.createTextNode("Estudio de transcripción"));
+  studioBtn.addEventListener("click", () => navigateToTranscribe(itemId, selectedTrackNum));
+
   const openPlayerBtn = document.createElement("button");
   openPlayerBtn.type = "button";
   openPlayerBtn.className = "secondary-btn";
@@ -70,6 +86,7 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
   openPlayerBtn.addEventListener("click", () => navigateToItem(itemId, selectedTrackNum));
 
   rightBar.appendChild(savedPill);
+  rightBar.appendChild(studioBtn);
   rightBar.appendChild(openPlayerBtn);
 
   topbar.appendChild(topLeft);
@@ -233,6 +250,30 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     coverActions.appendChild(uploadBtn);
     coverActions.appendChild(refreshStreamBtn);
 
+    if (item.coverSrc) {
+      const removeCoverBtn = document.createElement("button");
+      removeCoverBtn.type = "button";
+      removeCoverBtn.className = "secondary-btn";
+      removeCoverBtn.appendChild(icon("trash", 14));
+      removeCoverBtn.appendChild(document.createTextNode("Quitar portada"));
+      removeCoverBtn.addEventListener("click", async () => {
+        if (!window.confirm("¿Quitar la portada actual?")) return;
+        removeCoverBtn.disabled = true;
+        try {
+          item = await deleteItemCover(item.id);
+          showSaved("Portada eliminada");
+          if (onItemChanged) await onItemChanged(item);
+          renderActiveTab();
+        } catch (err) {
+          coverStatus.style.color = "#f39a90";
+          coverStatus.textContent = err.message;
+        } finally {
+          removeCoverBtn.disabled = false;
+        }
+      });
+      coverActions.appendChild(removeCoverBtn);
+    }
+
     coverBox.appendChild(dropzone);
     coverBox.appendChild(fileInput);
     coverBox.appendChild(coverActions);
@@ -279,12 +320,12 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     fieldsCol.appendChild(row);
 
     const trackInputs = [];
-    if (item.type === "album" && (item.tracks || []).length > 0) {
+    if ((item.tracks || []).length > 0) {
       const tracksGroup = document.createElement("div");
       tracksGroup.className = "field-group";
       const tl = document.createElement("label");
       tl.className = "field-label";
-      tl.textContent = "Títulos de las pistas";
+      tl.textContent = item.type === "album" ? "Pistas del álbum" : "Pista y audio";
       tracksGroup.appendChild(tl);
 
       const list = document.createElement("div");
@@ -300,8 +341,58 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
         inp.className = "field-input";
         inp.value = t.title || "";
         trackInputs.push({ number: t.number, input: inp });
+
+        const rowActions = document.createElement("div");
+        rowActions.className = "track-row-actions";
+
+        if (t.audioSrc) {
+          const delAudioBtn = document.createElement("button");
+          delAudioBtn.type = "button";
+          delAudioBtn.className = "track-mini-btn";
+          delAudioBtn.title = "Eliminar audio y marcas de tiempo de esta pista";
+          delAudioBtn.appendChild(icon("volumeX", 14));
+          delAudioBtn.addEventListener("click", async () => {
+            if (!window.confirm(`¿Eliminar el audio descargado de "${t.title}"? Se conservará la letra.`)) return;
+            try {
+              item = await deleteTrackAudio(item.id, t.number);
+              showSaved("Audio de pista eliminado");
+              if (onItemChanged) await onItemChanged(item);
+              renderActiveTab();
+            } catch (err) {
+              errMsg.hidden = false;
+              errMsg.textContent = err.message;
+            }
+          });
+          rowActions.appendChild(delAudioBtn);
+        }
+
+        if (item.tracks.length > 1) {
+          const delTrackBtn = document.createElement("button");
+          delTrackBtn.type = "button";
+          delTrackBtn.className = "track-mini-btn is-danger";
+          delTrackBtn.title = "Eliminar pista del álbum";
+          delTrackBtn.appendChild(icon("trash", 14));
+          delTrackBtn.addEventListener("click", async () => {
+            if (!window.confirm(`¿Eliminar definitivamente la pista "${t.title}" del álbum?`)) return;
+            try {
+              item = await deleteTrack(item.id, t.number);
+              if (selectedTrackNum > item.tracks.length) {
+                selectedTrackNum = Math.max(1, item.tracks.length);
+              }
+              showSaved("Pista eliminada");
+              if (onItemChanged) await onItemChanged(item);
+              renderActiveTab();
+            } catch (err) {
+              errMsg.hidden = false;
+              errMsg.textContent = err.message;
+            }
+          });
+          rowActions.appendChild(delTrackBtn);
+        }
+
         tRow.appendChild(num);
         tRow.appendChild(inp);
+        tRow.appendChild(rowActions);
         list.appendChild(tRow);
       });
       tracksGroup.appendChild(list);
@@ -357,8 +448,45 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     grid.appendChild(fieldsCol);
     card.appendChild(grid);
 
+    const dangerCard = document.createElement("section");
+    dangerCard.className = "danger-card";
+    const dangerInfo = document.createElement("div");
+    const dTitle = document.createElement("strong");
+    dTitle.style.display = "block";
+    dTitle.style.marginBottom = "3px";
+    dTitle.textContent = item.type === "album" ? "Eliminar álbum de la biblioteca" : "Eliminar canción de la biblioteca";
+    const dSub = document.createElement("span");
+    dSub.style.fontSize = "0.82rem";
+    dSub.style.color = "var(--muted)";
+    dSub.textContent = "Borra sus letras, portada, audios descargados y caché de sincronización.";
+    dangerInfo.appendChild(dTitle);
+    dangerInfo.appendChild(dSub);
+
+    const delItemBtn = document.createElement("button");
+    delItemBtn.type = "button";
+    delItemBtn.className = "danger-btn";
+    delItemBtn.appendChild(icon("trash", 14));
+    delItemBtn.appendChild(document.createTextNode("Eliminar ítem"));
+    delItemBtn.addEventListener("click", async () => {
+      if (!window.confirm(`¿Eliminar definitivamente "${item.artist} — ${item.title}"?`)) return;
+      delItemBtn.disabled = true;
+      try {
+        await deleteItem(item.id);
+        if (onItemChanged) await onItemChanged(null);
+        navigateToLibrary();
+      } catch (err) {
+        errMsg.hidden = false;
+        errMsg.textContent = err.message;
+        delItemBtn.disabled = false;
+      }
+    });
+
+    dangerCard.appendChild(dangerInfo);
+    dangerCard.appendChild(delItemBtn);
+
     body.innerHTML = "";
     body.appendChild(card);
+    body.appendChild(dangerCard);
   }
 
   function makeTrackPickerRow(onChangeTrack) {
@@ -436,7 +564,18 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     compareBtn.appendChild(icon("gitCompare", 14));
     compareBtn.appendChild(document.createTextNode("Comparar con Genius"));
     compareBtn.addEventListener("click", () => switchTab("diff"));
+
+    const openStudioBtn = document.createElement("button");
+    openStudioBtn.type = "button";
+    openStudioBtn.className = "secondary-btn";
+    openStudioBtn.appendChild(icon("mic", 14));
+    openStudioBtn.appendChild(document.createTextNode("Transcribir con audio"));
+    openStudioBtn.addEventListener("click", () => {
+      if (track) navigateToTranscribe(item.id, track.number);
+    });
+
     leftBtns.appendChild(compareBtn);
+    leftBtns.appendChild(openStudioBtn);
 
     const rightBtns = document.createElement("div");
     rightBtns.className = "editor-btn-group";

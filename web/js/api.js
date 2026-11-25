@@ -135,3 +135,59 @@ export function revertTrackToGenius(itemId, trackNumber) {
     method: "POST",
   });
 }
+
+export function deleteItemCover(itemId) {
+  return request(`/api/items/${encodeURIComponent(itemId)}/cover`, {
+    method: "DELETE",
+  });
+}
+
+export function deleteTrack(itemId, trackNumber) {
+  return request(`/api/items/${encodeURIComponent(itemId)}/tracks/${trackNumber}`, {
+    method: "DELETE",
+  });
+}
+
+export function deleteTrackAudio(itemId, trackNumber) {
+  return request(`/api/items/${encodeURIComponent(itemId)}/tracks/${trackNumber}/audio`, {
+    method: "DELETE",
+  });
+}
+
+export function saveTrackTimedLines(itemId, trackNumber, lines) {
+  return request(`/api/items/${encodeURIComponent(itemId)}/tracks/${trackNumber}/timed-lines`, {
+    method: "PUT",
+    body: JSON.stringify({ lines }),
+  });
+}
+
+export function submitTranscribeTrack(itemId, trackNumber, body = {}) {
+  return request(`/api/items/${encodeURIComponent(itemId)}/tracks/${trackNumber}/transcribe`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function submitImportUrl(body) {
+  return request("/api/items/import-url", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function uploadLocalAudio(formData) {
+  const resp = await fetch("/api/items/upload-audio", {
+    method: "POST",
+    body: formData,
+  });
+  let payload = null;
+  try {
+    payload = await resp.json();
+  } catch {
+    payload = null;
+  }
+  if (!resp.ok) {
+    throw new Error((payload && payload.detail) || `HTTP ${resp.status}`);
+  }
+  return payload;
+}

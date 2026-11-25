@@ -3,18 +3,22 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
-from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from genius_scraper.client import search_genius
 from genius_scraper.covers import clear_spotify_token_cache
+from genius_scraper.importers import add_from_local_audio, import_from_url
 from genius_scraper.jobs import job_manager
 from genius_scraper.library import (
     add_album,
     add_song,
     delete_item,
+    delete_item_cover,
+    delete_track_audio,
+    delete_track_from_item,
     get_item,
     get_track_genius_diff,
     list_items,
@@ -23,6 +27,7 @@ from genius_scraper.library import (
     refresh_track_genius_lyrics,
     resolve_media_path,
     revert_track_to_genius,
+    save_track_timed_lines,
     save_uploaded_cover,
     update_item_metadata,
     update_track_lyrics,
@@ -34,7 +39,12 @@ from genius_scraper.settings import (
     load_settings,
     save_settings,
 )
-from genius_scraper.sync import sync_item_all, sync_item_track, test_whisper_backend
+from genius_scraper.sync import (
+    sync_item_all,
+    sync_item_track,
+    test_whisper_backend,
+    transcribe_item_track_draft,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
@@ -91,6 +101,24 @@ class RefreshCoverRequest(BaseModel):
 
 class UpdateLyricsRequest(BaseModel):
     rawText: str = ""
+
+
+class TimedLinesRequest(BaseModel):
+    lines: list[dict] = []
+
+
+class TranscribeTrackRequest(BaseModel):
+    youtubeUrl: str | None = None
+    forceTranscribe: bool = False
+
+
+class ImportUrlRequest(BaseModel):
+    url: str
+    artist: str | None = None
+    title: str | None = None
+    syncAudio: bool = False
+    tryGenius: bool = True
+    transcribeIfMissing: bool = True
 
 
 @app.get("/", include_in_schema=False)
@@ -263,6 +291,153 @@ def api_revert_track_genius(item_id: str, track_number: int) -> dict:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/items/{item_id}/cover")
+def api_delete_cover(item_id: str) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        return delete_item_cover(item_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/api/items/{item_id}/tracks/{track_number}")
+def api_delete_track(item_id: str, track_number: int) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        return delete_track_from_item(item_id, track_number)
+    except (KeyError, LookupError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/items/{item_id}/tracks/{track_number}/audio")
+def api_delete_track_audio(item_id: str, track_number: int) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        return delete_track_audio(item_id, track_number)
+    except (KeyError, LookupError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.put("/api/items/{item_id}/tracks/{track_number}/timed-lines")
+def api_save_timed_lines(item_id: str, track_number: int, body: TimedLinesRequest) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        return save_track_timed_lines(item_id, track_number, body.lines)
+    except (KeyError, LookupError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/items/{item_id}/tracks/{track_number}/transcribe", status_code=202)
+def api_transcribe_track(item_id: str, track_number: int, body: TranscribeTrackRequest | None = Body(default=None)) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    item = get_item(item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Ítem no encontrado.")
+    track = next((t for t in item["tracks"] if t.get("number") == track_number), None)
+    if not track:
+        raise HTTPException(status_code=404, detail=f"Pista {track_number} no encontrada.")
+    ready, _, reason = is_transcription_configured()
+    if not ready:
+        raise HTTPException(status_code=400, detail=reason)
+
+    req = body or TranscribeTrackRequest()
+
+    def _task(progress_cb):
+        transcribe_item_track_draft(
+            item_id=item_id,
+            track_number=track_number,
+            explicit_url=req.youtubeUrl,
+            force_transcribe=req.forceTranscribe,
+            progress_cb=progress_cb,
+        )
+        return {"id": item_id}
+
+    job = job_manager.submit("transcribe", f"Transcribir: {track['title']}", _task, item_id=item_id)
+    return {"jobId": job["id"], "job": job}
+
+
+@app.post("/api/items/import-url", status_code=202)
+def api_import_url(body: ImportUrlRequest) -> dict:
+    url = (body.url or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="Indica una URL válida.")
+
+    label = body.title or url
+    if body.artist and body.title:
+        label = f"{body.artist} — {body.title}"
+
+    def _task(progress_cb):
+        return import_from_url(
+            url=url,
+            artist=body.artist,
+            title=body.title,
+            sync_audio=body.syncAudio,
+            try_genius=body.tryGenius,
+            transcribe_if_missing=body.transcribeIfMissing,
+            progress_cb=progress_cb,
+        )
+
+    job = job_manager.submit("import_url", label, _task)
+    return {"jobId": job["id"], "job": job}
+
+
+@app.post("/api/items/upload-audio")
+async def api_upload_audio(
+    audio: UploadFile = File(...),
+    artist: str = Form(...),
+    title: str = Form(...),
+    transcribe: bool = Form(False),
+    cover: UploadFile | None = File(default=None),
+) -> dict:
+    audio_bytes = await audio.read()
+    cover_bytes = await cover.read() if cover is not None else None
+    try:
+        item = add_from_local_audio(
+            audio_bytes=audio_bytes,
+            filename=audio.filename or "audio.mp3",
+            artist=artist,
+            title=title,
+            cover_bytes=cover_bytes,
+            cover_content_type=(cover.content_type or "") if cover is not None else "",
+            cover_filename=(cover.filename or "") if cover is not None else "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if transcribe:
+        ready, _, _ = is_transcription_configured()
+        if ready:
+            def _task(progress_cb):
+                transcribe_item_track_draft(
+                    item_id=item["id"],
+                    track_number=1,
+                    progress_cb=progress_cb,
+                )
+                return {"id": item["id"]}
+
+            job = job_manager.submit("transcribe", f"Transcribir: {item['title']}", _task, item_id=item["id"])
+            return {"item": item, "jobId": job["id"], "job": job}
+
+    return {"item": item}
 
 
 @app.get("/api/search")
