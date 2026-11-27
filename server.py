@@ -3,8 +3,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
-from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -14,6 +15,7 @@ from genius_scraper.importers import add_from_local_audio, import_from_url
 from genius_scraper.jobs import job_manager
 from genius_scraper.llm import format_lyrics_with_groq
 from genius_scraper.media_search import search_media
+from genius_scraper.share import create_story_video
 from genius_scraper.library import (
     add_album,
     add_song,
@@ -395,6 +397,53 @@ def api_format_lyrics(
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"formatted": formatted}
+
+
+@app.post("/api/items/{item_id}/tracks/{track_number}/share/video")
+async def api_share_video(
+    item_id: str,
+    track_number: int,
+    image: UploadFile = File(...),
+    start: float = Form(0.0),
+    duration: float = Form(15.0),
+    width: int = Form(1080),
+    height: int = Form(1920),
+) -> Response:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if (image.content_type or "").lower() not in {"image/png", "image/jpeg", "image/webp"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Formato de imagen no soportado (usa PNG, JPEG o WebP).",
+        )
+    image_bytes = await image.read()
+    try:
+        video = await run_in_threadpool(
+            create_story_video,
+            item_id,
+            track_number,
+            image_bytes,
+            start,
+            duration,
+            width,
+            height,
+        )
+    except (KeyError, LookupError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return Response(
+        content=video,
+        media_type="video/mp4",
+        headers={
+            "Content-Disposition": 'attachment; filename="story.mp4"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.post("/api/items/{item_id}/tracks/{track_number}/transcribe", status_code=202)
