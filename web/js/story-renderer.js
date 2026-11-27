@@ -265,7 +265,7 @@ export function buildColorThemes(rawPalette = []) {
     },
     {
       id: "obsidian",
-      label: "Fonoteca",
+      label: "Obsidiana",
       swatch: "#0d0c0c",
       bg1: "#0d0c0c",
       bg2: "#161414",
@@ -371,9 +371,24 @@ function roundedRectPath(ctx, x, y, w, h, r) {
 }
 
 function drawImageCover(ctx, img, x, y, w, h) {
+  drawImageFit(ctx, img, x, y, w, h, "cover");
+}
+
+function drawImageFit(ctx, img, x, y, w, h, fit = "cover") {
   const iw = img.naturalWidth || img.width;
   const ih = img.naturalHeight || img.height;
   if (!iw || !ih) return;
+  if (fit === "fill") {
+    ctx.drawImage(img, x, y, w, h);
+    return;
+  }
+  if (fit === "contain") {
+    const scale = Math.min(w / iw, h / ih);
+    const dw = iw * scale;
+    const dh = ih * scale;
+    ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+    return;
+  }
   const scale = Math.max(w / iw, h / ih);
   const sw = w / scale;
   const sh = h / scale;
@@ -423,59 +438,83 @@ function getInitials(artist, title) {
 }
 
 function drawCoverArtwork(ctx, coverImg, x, y, size, radius, track, accentColor, borderColor) {
+  return drawCoverArtworkRect(
+    ctx,
+    coverImg,
+    { x, y, width: size, height: size, fit: "cover", opacity: 1 },
+    radius,
+    track,
+    accentColor,
+    borderColor
+  );
+}
+
+function drawCoverArtworkRect(ctx, coverImg, rect, radius, track, accentColor, borderColor) {
+  const x = Number(rect?.x) || 0;
+  const y = Number(rect?.y) || 0;
+  const w = Math.max(1, Number(rect?.width) || 1);
+  const h = Math.max(1, Number(rect?.height) || 1);
+  const base = Math.min(w, h);
+  const fit = rect?.fit || "cover";
+  const opacity = rect?.opacity == null ? 1 : clamp(Number(rect.opacity), 0, 1);
+  const corner = Math.min(radius, base / 2);
+
   ctx.save();
+  ctx.globalAlpha = opacity;
   ctx.shadowColor = "rgba(0, 0, 0, 0.48)";
-  ctx.shadowBlur = size * 0.12;
-  ctx.shadowOffsetY = size * 0.04;
-  roundedRectPath(ctx, x, y, size, size, radius);
+  ctx.shadowBlur = base * 0.12;
+  ctx.shadowOffsetY = base * 0.04;
+  roundedRectPath(ctx, x, y, w, h, corner);
   ctx.fillStyle = "#181615";
   ctx.fill();
   ctx.restore();
 
   ctx.save();
-  roundedRectPath(ctx, x, y, size, size, radius);
+  ctx.globalAlpha = opacity;
+  roundedRectPath(ctx, x, y, w, h, corner);
   ctx.clip();
 
   if (coverImg) {
-    drawImageCover(ctx, coverImg, x, y, size, size);
+    drawImageFit(ctx, coverImg, x, y, w, h, fit);
   } else {
-    const grad = ctx.createLinearGradient(x, y, x + size, y + size);
+    const grad = ctx.createLinearGradient(x, y, x + w, y + h);
     grad.addColorStop(0, "#1f1c1b");
     grad.addColorStop(1, "#100f0e");
     ctx.fillStyle = grad;
-    ctx.fillRect(x, y, size, size);
+    ctx.fillRect(x, y, w, h);
 
-    const cx = x + size / 2;
-    const cy = y + size / 2;
-    const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 0.56);
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, base * 0.56);
     glow.addColorStop(0, rgbaFromHex(accentColor, 0.24));
     glow.addColorStop(1, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = glow;
-    ctx.fillRect(x, y, size, size);
+    ctx.fillRect(x, y, w, h);
 
     ctx.strokeStyle = "rgba(246, 244, 239, 0.1)";
-    ctx.lineWidth = Math.max(1.5, size * 0.006);
+    ctx.lineWidth = Math.max(1.5, base * 0.006);
     ctx.beginPath();
-    ctx.arc(cx, cy, size * 0.34, 0, Math.PI * 2);
+    ctx.arc(cx, cy, base * 0.34, 0, Math.PI * 2);
     ctx.stroke();
 
     ctx.strokeStyle = rgbaFromHex(accentColor, 0.45);
     ctx.beginPath();
-    ctx.arc(cx, cy, size * 0.11, 0, Math.PI * 2);
+    ctx.arc(cx, cy, base * 0.11, 0, Math.PI * 2);
     ctx.stroke();
 
     ctx.fillStyle = "#f6f4ef";
-    ctx.font = `700 ${Math.round(size * 0.24)}px ${DISPLAY_FONT}`;
+    ctx.font = `700 ${Math.round(base * 0.24)}px ${DISPLAY_FONT}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(getInitials(track?.artist, track?.title), cx, cy + size * 0.01);
+    ctx.fillText(getInitials(track?.artist, track?.title), cx, cy + base * 0.01);
   }
   ctx.restore();
 
   ctx.save();
-  roundedRectPath(ctx, x, y, size, size, radius);
+  ctx.globalAlpha = opacity;
+  roundedRectPath(ctx, x, y, w, h, corner);
   ctx.strokeStyle = borderColor || "rgba(246, 244, 239, 0.16)";
-  ctx.lineWidth = Math.max(1.5, size * 0.004);
+  ctx.lineWidth = Math.max(1.5, base * 0.004);
   ctx.stroke();
   ctx.restore();
 }
@@ -696,22 +735,15 @@ function drawFloatingSongCard(ctx, context, coverImg, theme, { x, y, width }) {
   ctx.restore();
 }
 
-function drawFooterBrand(ctx, context, theme, y = 1755) {
+function drawFooterMeta(ctx, context, theme, y = 1755) {
+  const meta = [context.track?.album, context.track?.year].filter(Boolean).join(" · ");
+  if (!meta) return;
   ctx.save();
   ctx.font = `600 20px ${DISPLAY_FONT}`;
   ctx.fillStyle = theme.subtle;
   ctx.textBaseline = "middle";
-
-  const meta = [context.track?.album, context.track?.year].filter(Boolean).join(" · ");
-  if (meta) {
-    ctx.textAlign = "left";
-    ctx.fillText(truncateLine(ctx, meta, 560), 88, y);
-    ctx.textAlign = "right";
-    ctx.fillText("FONOTECA", STORY_WIDTH - 88, y);
-  } else {
-    ctx.textAlign = "center";
-    ctx.fillText("FONOTECA", STORY_WIDTH / 2, y);
-  }
+  ctx.textAlign = "center";
+  ctx.fillText(truncateLine(ctx, meta, 760), STORY_WIDTH / 2, y);
   ctx.restore();
 }
 
@@ -830,43 +862,55 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
 
   if (layout === "cover") {
     if (!showLyrics) {
-      const coverSize = 680;
-      const coverX = (STORY_WIDTH - coverSize) / 2;
-      const coverY = 445;
+      const coverRect = context?.layout?.cover || {
+        x: (STORY_WIDTH - 680) / 2,
+        y: 445,
+        width: 680,
+        height: 680,
+        fit: "cover",
+        opacity: 1,
+      };
+      const coverBase = Math.min(coverRect.width, coverRect.height);
+      const coverCenterX = coverRect.x + coverRect.width / 2;
+      const coverCenterY = coverRect.y + coverRect.height / 2;
 
-      // Halo sutil detrás de la carátula
       const halo = ctx.createRadialGradient(
-        STORY_WIDTH / 2,
-        coverY + coverSize / 2,
-        coverSize * 0.2,
-        STORY_WIDTH / 2,
-        coverY + coverSize / 2,
-        coverSize * 0.72
+        coverCenterX,
+        coverCenterY,
+        coverBase * 0.2,
+        coverCenterX,
+        coverCenterY,
+        coverBase * 0.72
       );
       halo.addColorStop(0, rgbaFromHex(activeTheme.accent, 0.26));
       halo.addColorStop(1, "rgba(0, 0, 0, 0)");
       ctx.fillStyle = halo;
-      ctx.fillRect(0, coverY - 120, STORY_WIDTH, coverSize + 240);
+      ctx.fillRect(0, 0, STORY_WIDTH, STORY_HEIGHT);
 
-      drawCoverArtwork(
+      drawCoverArtworkRect(
         ctx,
         coverImg,
-        coverX,
-        coverY,
-        coverSize,
+        coverRect,
         34,
         context.track,
         activeTheme.accent,
         activeTheme.border
       );
 
+      const textAbove = coverRect.y + coverRect.height > 1320;
+      const titleLines = wrapTextLines(ctx, context.track?.title || "", 860, 2);
+      const titleHeight = titleLines.length * 62;
+      const blockHeight = titleHeight + 12 + 30 + 50 + 26;
+      const blockTop = textAbove
+        ? coverRect.y - 56 - blockHeight
+        : coverRect.y + coverRect.height + 56;
+
       ctx.save();
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       ctx.font = `700 52px ${DISPLAY_FONT}`;
       ctx.fillStyle = activeTheme.ink;
-      const titleLines = wrapTextLines(ctx, context.track?.title || "", 860, 2);
-      let cursorY = coverY + coverSize + 64;
+      let cursorY = blockTop;
       titleLines.forEach((line) => {
         ctx.fillText(line, STORY_WIDTH / 2, cursorY);
         cursorY += 62;
@@ -877,10 +921,9 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
       const artistSub = [context.track?.artist, context.track?.album].filter(Boolean).join(" · ");
       ctx.fillText(truncateLine(ctx, artistSub, 860), STORY_WIDTH / 2, cursorY + 12);
 
-      // Barra minimalista de progreso del clip
       const barW = 540;
       const barX = (STORY_WIDTH - barW) / 2;
-      const barY = cursorY + 86;
+      const barY = cursorY + 12 + 30 + 44;
       roundedRectPath(ctx, barX, barY, barW, 6, 3);
       ctx.fillStyle = activeTheme.border;
       ctx.fill();
@@ -946,7 +989,7 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
         showAccentBar: true,
       });
     }
-    drawFooterBrand(ctx, context, activeTheme, 1760);
+    drawFooterMeta(ctx, context, activeTheme, 1760);
   } else if (layout === "lyrics") {
     let bodyTop = 285;
     if (showCoverCard) {
@@ -1005,7 +1048,7 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
       });
       ctx.restore();
     }
-    drawFooterBrand(ctx, context, activeTheme, 1755);
+    drawFooterMeta(ctx, context, activeTheme, 1755);
   } else if (layout === "card") {
     const cardW = 904;
     const cardX = (STORY_WIDTH - cardW) / 2;
@@ -1060,7 +1103,7 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
     }
 
     if (showCoverCard || showLyrics) {
-      drawFooterBrand(ctx, context, activeTheme, 1760);
+      drawFooterMeta(ctx, context, activeTheme, 1760);
     }
   }
 

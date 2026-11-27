@@ -1,6 +1,8 @@
 import { icon } from "./icons.js";
 import {
   MAX_STORY_DURATION,
+  STORY_HEIGHT,
+  STORY_WIDTH,
   buildStoryContext,
   computeFragment,
   downloadBlob,
@@ -32,6 +34,35 @@ function formatClock(sec) {
 
 function clamp(v, min, max) {
   return Math.min(max, Math.max(min, v));
+}
+
+const COVER_MIN_SIZE = 320;
+const COVER_MAX_SIZE = 900;
+const COVER_DEFAULT_SIZE = 680;
+const COVER_POSITIONS = [
+  "top-left", "top-center", "top-right",
+  "middle-left", "middle-center", "middle-right",
+  "bottom-left", "bottom-center", "bottom-right",
+];
+
+function coverRectFor(position, size) {
+  const sizePx = clamp(Number(size) || COVER_DEFAULT_SIZE, COVER_MIN_SIZE, COVER_MAX_SIZE);
+  const [row = "middle", col = "center"] = String(position || "middle-center").split("-");
+  const margin = 80;
+  const xMap = {
+    left: margin,
+    center: (STORY_WIDTH - sizePx) / 2,
+    right: STORY_WIDTH - margin - sizePx,
+  };
+  const yMap = { top: 280, middle: 445, bottom: 660 };
+  return {
+    x: Math.round(clamp(xMap[col] ?? xMap.center, 0, STORY_WIDTH - sizePx) * 10) / 10,
+    y: Math.round(clamp(yMap[row] ?? yMap.middle, 0, STORY_HEIGHT - sizePx) * 10) / 10,
+    width: sizePx,
+    height: sizePx,
+    fit: "cover",
+    opacity: 1,
+  };
 }
 
 export function openShareModal(
@@ -66,6 +97,8 @@ export function openShareModal(
     showLyrics: hasLyrics && initialLayout !== "cover",
     showCoverCard: true,
     cardPosition: "bottom", // "top" | "center" | "bottom"
+    coverPosition: "middle-center",
+    coverSize: COVER_DEFAULT_SIZE,
     startLineIndex: safeStartLine,
     lineCount: initialLineCount,
     audioDurationMode:
@@ -258,8 +291,11 @@ export function openShareModal(
       state.layout = def.id;
       if (def.id === "lyrics" && hasLyrics) {
         state.showLyrics = true;
-      } else if (def.id === "cover" && state.bgMode === "photo" && !state.customImageDataUrl) {
-        state.bgMode = "color";
+      } else if (def.id === "cover") {
+        state.showLyrics = false;
+        if (state.bgMode === "photo" && !state.customImageDataUrl) {
+          state.bgMode = "color";
+        }
       }
       invalidateAndRender();
     });
@@ -268,6 +304,64 @@ export function openShareModal(
   });
   layoutSec.appendChild(layoutTitle);
   layoutSec.appendChild(layoutGrid);
+
+  // 2b. Carátula (posición y tamaño)
+  const coverSec = document.createElement("section");
+  coverSec.className = "share-section";
+  const coverTitle = document.createElement("div");
+  coverTitle.className = "share-section-title";
+  coverTitle.textContent = "Carátula";
+  const coverHint = document.createElement("p");
+  coverHint.className = "share-hint";
+  coverHint.textContent = "Posición y tamaño de la carátula. Solo se aplica al diseño Portada sin versos.";
+  const coverGrid = document.createElement("div");
+  coverGrid.className = "share-cover-grid";
+  const coverPosBtns = {};
+  COVER_POSITIONS.forEach((position) => {
+    const [row, col] = position.split("-");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "share-cover-pos";
+    btn.title = position;
+    btn.setAttribute("aria-label", position);
+    const dot = document.createElement("span");
+    dot.className = "share-cover-pos-dot";
+    dot.style.left = col === "left" ? "26%" : col === "right" ? "74%" : "50%";
+    dot.style.top = row === "top" ? "26%" : row === "bottom" ? "74%" : "50%";
+    btn.appendChild(dot);
+    btn.addEventListener("click", () => {
+      state.coverPosition = position;
+      invalidateAndRender();
+    });
+    coverPosBtns[position] = btn;
+    coverGrid.appendChild(btn);
+  });
+  const coverSizeRow = document.createElement("div");
+  coverSizeRow.className = "share-cover-size";
+  const coverSizeLabel = document.createElement("span");
+  coverSizeLabel.className = "share-cover-size-label";
+  coverSizeLabel.textContent = "Tamaño";
+  const coverSizeRange = document.createElement("input");
+  coverSizeRange.type = "range";
+  coverSizeRange.min = String(COVER_MIN_SIZE);
+  coverSizeRange.max = String(COVER_MAX_SIZE);
+  coverSizeRange.step = "10";
+  coverSizeRange.value = String(state.coverSize);
+  const coverSizeValue = document.createElement("span");
+  coverSizeValue.className = "share-cover-size-value";
+  coverSizeValue.textContent = `${state.coverSize} px`;
+  coverSizeRange.addEventListener("input", () => {
+    state.coverSize = Number(coverSizeRange.value);
+    coverSizeValue.textContent = `${state.coverSize} px`;
+    invalidateAndRender();
+  });
+  coverSizeRow.appendChild(coverSizeLabel);
+  coverSizeRow.appendChild(coverSizeRange);
+  coverSizeRow.appendChild(coverSizeValue);
+  coverSec.appendChild(coverTitle);
+  coverSec.appendChild(coverHint);
+  coverSec.appendChild(coverGrid);
+  coverSec.appendChild(coverSizeRow);
 
   // 3. Fondo
   const bgSec = document.createElement("section");
@@ -616,6 +710,7 @@ export function openShareModal(
 
   controlsCol.appendChild(formatSec);
   controlsCol.appendChild(layoutSec);
+  controlsCol.appendChild(coverSec);
   controlsCol.appendChild(bgSec);
   controlsCol.appendChild(elementsSec);
   controlsCol.appendChild(versesSec);
@@ -760,6 +855,13 @@ export function openShareModal(
         fragment: selected,
       },
       customImage: state.customImageDataUrl ? { dataUrl: state.customImageDataUrl } : null,
+      layout: {
+        ...(baseContext?.layout || {}),
+        cover:
+          state.layout === "cover" && !state.showLyrics
+            ? coverRectFor(state.coverPosition, state.coverSize)
+            : null,
+      },
     };
   }
 
@@ -773,6 +875,10 @@ export function openShareModal(
       showLyrics: state.showLyrics,
       showCoverCard: state.showCoverCard,
       cardPosition: state.cardPosition,
+      coverLayout:
+        state.layout === "cover" && !state.showLyrics
+          ? coverRectFor(state.coverPosition, state.coverSize)
+          : null,
     };
   }
 
@@ -983,6 +1089,13 @@ export function openShareModal(
     palettePanel.hidden = state.bgMode !== "color";
     photoPanel.hidden = state.bgMode !== "photo";
     renderSwatches();
+
+    coverSec.hidden = !(state.layout === "cover" && !state.showLyrics);
+    Object.entries(coverPosBtns).forEach(([position, btn]) => {
+      btn.classList.toggle("is-active", position === state.coverPosition);
+    });
+    coverSizeRange.value = String(state.coverSize);
+    coverSizeValue.textContent = `${state.coverSize} px`;
 
     if (state.customImageDataUrl) {
       photoDropTitle.textContent = state.customImageName || "Foto seleccionada";

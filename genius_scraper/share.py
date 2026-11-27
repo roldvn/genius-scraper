@@ -73,7 +73,7 @@ def create_story_video(
         f"crop={width_i}:{height_i},setsar=1,format=yuv420p"
     )
 
-    with tempfile.TemporaryDirectory(prefix="fonoteca-story-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="story-") as tmp:
         image_path = Path(tmp) / "frame.img"
         image_path.write_bytes(image_bytes)
         output_path = Path(tmp) / "story.mp4"

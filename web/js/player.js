@@ -7,7 +7,7 @@ import {
   navigateToTiming,
 } from "./state.js";
 
-const VOLUME_STORAGE_KEY = "fonoteca_volume";
+const VOLUME_STORAGE_KEY = "player_volume";
 
 function pad2(n) {
   return String(n).padStart(2, "0");

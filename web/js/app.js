@@ -189,7 +189,7 @@ async function renderRoute() {
       currentView.unmount();
       currentView = null;
     }
-    document.title = "Configuración — Fonoteca";
+    document.title = "Configuración";
     currentView = mountSettings(appRoot, {
       onBack: navigateBackFromSettings,
       onSaved: handleSettingsSaved,
@@ -202,7 +202,7 @@ async function renderRoute() {
       currentView.unmount();
       currentView = null;
     }
-    document.title = "Editar — Fonoteca";
+    document.title = "Editar";
     currentView = mountEditor(appRoot, route.itemId, route.trackNumber, {
       onBack: navigateBackFromEditor,
       initialTab: route.initialTab,
@@ -249,7 +249,7 @@ async function renderRoute() {
     currentView = null;
   }
 
-  document.title = "Fonoteca — Letras sincronizadas";
+  document.title = "Letras sincronizadas";
   currentView = mountLibrary(appRoot, {
     onOpenAddModal: handleOpenAddModal,
     onOpenSettingsModal: handleOpenSettingsModal,
