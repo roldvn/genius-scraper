@@ -10,6 +10,11 @@ function round3(value) {
   return Math.round(value * 1000) / 1000;
 }
 
+function toFiniteNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
 function rgbToHex(r, g, b) {
   return `#${[r, g, b]
     .map((v) => clamp(v, 0, 255).toString(16).padStart(2, "0"))
@@ -78,6 +83,21 @@ export async function getCoverDataUrl(url) {
   }
 }
 
+export async function getCoverInfo(url) {
+  const dataUrl = await getCoverDataUrl(url);
+  if (!dataUrl) return null;
+  try {
+    const img = await loadImage(dataUrl);
+    return {
+      dataUrl,
+      width: img.naturalWidth || img.width || null,
+      height: img.naturalHeight || img.height || null,
+    };
+  } catch {
+    return { dataUrl, width: null, height: null };
+  }
+}
+
 export async function extractPalette(url, count = 5) {
   if (!url) return [];
   const img = await loadImage(url);
@@ -118,6 +138,48 @@ export async function extractPalette(url, count = 5) {
     ));
 }
 
+const COVER_FIT_MODES = new Set(["cover", "contain", "fill"]);
+
+export function normalizeCoverLayout(
+  cover,
+  { canvasWidth = STORY_WIDTH, canvasHeight = STORY_HEIGHT, imageAspect = null } = {}
+) {
+  if (!cover || typeof cover !== "object") return null;
+  const aspect = toFiniteNumber(imageAspect);
+  const safeAspect = aspect && aspect > 0 ? aspect : null;
+
+  let width = toFiniteNumber(cover.width);
+  let height = toFiniteNumber(cover.height);
+  if (width == null && height != null && safeAspect) width = height * safeAspect;
+  if (height == null && width != null && safeAspect) height = width / safeAspect;
+
+  const x = toFiniteNumber(cover.x);
+  const y = toFiniteNumber(cover.y);
+  if (width == null || height == null || x == null || y == null) return null;
+
+  const cw = toFiniteNumber(canvasWidth) ?? STORY_WIDTH;
+  const ch = toFiniteNumber(canvasHeight) ?? STORY_HEIGHT;
+  width = clamp(width, 1, Math.max(1, cw));
+  height = clamp(height, 1, Math.max(1, ch));
+
+  return {
+    x: round3(clamp(x, 0, Math.max(0, cw - width))),
+    y: round3(clamp(y, 0, Math.max(0, ch - height))),
+    width: round3(width),
+    height: round3(height),
+    fit: COVER_FIT_MODES.has(cover.fit) ? cover.fit : "cover",
+    opacity: round3(clamp(toFiniteNumber(cover.opacity) ?? 1, 0, 1)),
+  };
+}
+
+export function normalizeStoryLayout(layout, options = {}) {
+  const source = layout && typeof layout === "object" ? layout : {};
+  return {
+    ...source,
+    cover: normalizeCoverLayout(source.cover, options),
+  };
+}
+
 export function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -135,14 +197,21 @@ export async function buildStoryContext({
   maxLines = 6,
   customImageDataUrl = null,
   includeLyrics = true,
+  layout = null,
+  coverLayout = null,
 } = {}) {
   const lines = Array.isArray(track?.lines) ? track.lines : [];
   const fragment = computeFragment(lines, startLineIndex, maxDuration, maxLines);
   const coverUrl = item?.coverSrc || track?.coverUrl || null;
-  const [coverDataUrl, palette] = await Promise.all([
-    getCoverDataUrl(coverUrl),
+  const [coverInfo, palette] = await Promise.all([
+    getCoverInfo(coverUrl),
     extractPalette(coverUrl).catch(() => []),
   ]);
+  const coverDataUrl = coverInfo?.dataUrl || null;
+  const coverAspect =
+    coverInfo?.width && coverInfo?.height ? coverInfo.width / coverInfo.height : null;
+  const requestedLayout = layout || (coverLayout ? { cover: coverLayout } : null);
+  const normalizedLayout = normalizeStoryLayout(requestedLayout, { imageAspect: coverAspect });
 
   return {
     version: 1,
@@ -161,6 +230,8 @@ export async function buildStoryContext({
       year: item?.year || "",
       coverUrl,
       coverDataUrl,
+      coverWidth: coverInfo?.width ?? null,
+      coverHeight: coverInfo?.height ?? null,
       audioSrc: track?.audioSrc || null,
       duration: Number(track?.duration) || null,
     },
@@ -180,6 +251,7 @@ export async function buildStoryContext({
     },
     customImage: customImageDataUrl ? { dataUrl: customImageDataUrl } : null,
     palette,
+    layout: normalizedLayout,
     fragment,
   };
 }
