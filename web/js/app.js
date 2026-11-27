@@ -11,6 +11,7 @@ import { mountEditor } from "./editor.js";
 import { mountLibrary } from "./library.js";
 import { mountPlayer } from "./player.js";
 import { mountSettings } from "./settings.js";
+import { openShareModal } from "./share-modal.js";
 import {
   appState,
   navigateBackFromEditor,
@@ -115,6 +116,15 @@ function handleOpenAddModal() {
 
 function handleOpenSettingsModal() {
   navigateToSettings();
+}
+
+function handleOpenShareModal({ item, track, lineIndex, pauseAudio }) {
+  openShareModal(modalRoot, {
+    item,
+    track,
+    initialLineIndex: lineIndex,
+    onPauseMainAudio: pauseAudio,
+  });
 }
 
 async function handleSettingsSaved(updatedSettings) {
@@ -226,6 +236,7 @@ async function renderRoute() {
       currentView = mountPlayer(appRoot, item, route.trackNumber, {
         onRequestSync: handleSyncFromPlayer,
         onOpenSettings: handleOpenSettingsModal,
+        onOpenShare: handleOpenShareModal,
       });
     } catch {
       navigateToLibrary();

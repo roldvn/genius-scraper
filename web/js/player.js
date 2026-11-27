@@ -145,6 +145,17 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   tracklistBtn.appendChild(icon("listMusic", 15));
   tracklistBtn.appendChild(document.createTextNode("Tracklist"));
 
+  const shareBtn = document.createElement("button");
+  shareBtn.type = "button";
+  shareBtn.className = "rail-toggle rail-share-btn";
+  shareBtn.title = "Crear historia para compartir (S)";
+  shareBtn.setAttribute("aria-label", "Compartir historia");
+  shareBtn.appendChild(icon("share2", 15));
+  const shareLabel = document.createElement("span");
+  shareLabel.className = "rail-share-label";
+  shareLabel.textContent = "Compartir";
+  shareBtn.appendChild(shareLabel);
+
   const editBtn = document.createElement("button");
   editBtn.type = "button";
   editBtn.className = "icon-ghost-btn";
@@ -168,6 +179,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   });
 
   railRight.appendChild(tracklistBtn);
+  railRight.appendChild(shareBtn);
   railRight.appendChild(editBtn);
   railRight.appendChild(settingsBtn);
 
@@ -1177,8 +1189,25 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     document.removeEventListener("pointerup", onPointerUp);
   }
 
+  function openShareStory() {
+    if (callbacks.onOpenShare) {
+      callbacks.onOpenShare({
+        item,
+        track: currentTrack(),
+        lineIndex: state.lineIndex,
+        pauseAudio: () => {
+          if (!audio.paused) audio.pause();
+        },
+      });
+    }
+  }
+
   // --- Wire Events ---
   backBtn.addEventListener("click", () => navigateToLibrary());
+  shareBtn.addEventListener("click", () => {
+    shareBtn.blur();
+    openShareStory();
+  });
   if (!isSingle) {
     brandBtn.addEventListener("click", () => {
       brandBtn.blur();
@@ -1392,6 +1421,9 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     } else if (lower === "v") {
       e.preventDefault();
       toggleFullMode();
+    } else if (lower === "s") {
+      e.preventDefault();
+      openShareStory();
     }
   }
 
