@@ -188,6 +188,53 @@ def title_match_ratio(title: str, cand_title: str) -> float:
     return len(title_tokens & cand_tokens) / len(title_tokens)
 
 
+def _title_variants(title: str) -> list[str]:
+    """Genera variantes del título para buscar en YouTube (quita paréntesis, feat, puntuación)."""
+    title = (title or "").strip()
+    if not title:
+        return []
+    variants = [title]
+    without_parens = re.sub(r"[\(（][^\)）]*[\)）]", " ", title)
+    without_parens = re.sub(r"\[[^\]]*\]", " ", without_parens)
+    without_parens = re.sub(r"\b(feat\.?|ft\.?|featuring)\b.*$", " ", without_parens, flags=re.I)
+    without_parens = re.sub(r"\s+", " ", without_parens).strip(" -–—")
+    variants.append(without_parens)
+    for group in re.findall(r"[\(（]([^\)）]*)[\)）]", title):
+        group = re.sub(r"\b(feat\.?|ft\.?|featuring)\b.*$", " ", group, flags=re.I)
+        group = re.sub(r"\s+", " ", group).strip(" -–—")
+        if len(group) >= 3:
+            variants.append(group)
+
+    out: list[str] = []
+    for variant in variants:
+        stripped = re.sub(r"[。、,.!?¡¿\"'“”‘’]", " ", variant or "")
+        stripped = re.sub(r"\s+", " ", stripped).strip()
+        for value in (variant, stripped):
+            if value and value.lower() not in {existing.lower() for existing in out}:
+                out.append(value)
+    return out
+
+
+def _core_title_match(title: str, cand_title: str) -> float:
+    """Coincidencia del núcleo del título (antes del paréntesis), útil con títulos no latinos."""
+    core = re.split(r"[\(（]", title or "", 1)[0]
+    core = re.sub(r"[。、,.!?¡¿\"'“”‘’]", " ", core)
+    core = re.sub(r"\s+", " ", core).strip()
+    if not core:
+        return 0.0
+    candidate = re.sub(r"[。、,.!?¡¿\"'“”‘’]", " ", (cand_title or "").lower())
+    candidate = re.sub(r"\s+", " ", candidate).strip()
+    if core.lower() in candidate:
+        return 1.0
+    if not core.isascii():
+        compact_core = re.sub(r"\s+", "", core)
+        compact_candidate = re.sub(r"\s+", "", candidate)
+        if compact_core and compact_core in compact_candidate:
+            return 1.0
+        return difflib.SequenceMatcher(None, compact_core, compact_candidate).ratio()
+    return 0.0
+
+
 def score_youtube_candidate(entry: dict, artist: str, title: str) -> float:
     """Puntúa resultados de yt-dlp priorizando audio oficial."""
     cand_title = (entry.get("title") or "").lower()
@@ -197,21 +244,32 @@ def score_youtube_candidate(entry: dict, artist: str, title: str) -> float:
     title_norm = strip_accents(title.lower())
     cand_norm = strip_accents(cand_title)
     artist_norm = strip_accents(artist.lower())
+    artist_compact = re.sub(r"[^a-z0-9]+", "", artist_norm)
+    channel_norm = strip_accents(channel)
+    channel_compact = re.sub(r"[^a-z0-9]+", "", channel_norm)
+    cand_compact = re.sub(r"[^a-z0-9]+", "", cand_norm)
+    artist_in_channel = bool(artist_compact) and artist_compact in channel_compact
+    artist_in_title = bool(artist_compact) and artist_compact in cand_compact
 
-    match = title_match_ratio(title, cand_title)
+    if artist_compact and not (artist_in_channel or artist_in_title):
+        return -1e9
+
+    match = max(title_match_ratio(title, cand_title), _core_title_match(title, cand_title))
     # Si el candidato no menciona el título, es otra canción: descartarlo.
-    if _significant_title_tokens(title) and match < 0.25:
+    if _significant_title_tokens(title) and match < 0.25 and not (
+        artist_norm and artist_norm in strip_accents(channel) and _core_title_match(title, cand_title) > 0.5
+    ):
         return -1e9
 
     score = 40.0 * match
-    if "topic" in channel and artist_norm in strip_accents(channel):
+    if "topic" in channel and artist_in_channel:
         score += 130.0
-    elif artist_norm in strip_accents(channel):
+    elif artist_in_channel:
         score += 90.0
 
     if title_norm in cand_norm:
         score += 65.0
-    if artist_norm in cand_norm:
+    if artist_in_title:
         score += 30.0
     if "audio" in cand_norm or "official" in cand_norm:
         score += 15.0
@@ -281,6 +339,14 @@ def search_youtube_url(artist: str, album: str, title: str) -> dict:
         f"{artist}",
         f"{title}",
     ]
+    for variant in _title_variants(title):
+        raw_queries.extend(
+            [
+                f"{artist} {variant} {album}",
+                f"{artist} {variant}",
+                f"{variant} {artist}",
+            ]
+        )
     queries: list[str] = []
     for q in raw_queries:
         q = re.sub(r"\s+", " ", q).strip()
@@ -346,6 +412,7 @@ def download_audio(url: str, output_mp3: Path, force: bool = False, quality: str
         "--audio-format", "mp3",
         "--audio-quality", audio_quality,
         "--no-playlist",
+        "--force-overwrites",
         "-o", template,
     ]
     attempts = [
@@ -1414,6 +1481,21 @@ def _is_track_synced(track: dict) -> bool:
     )
 
 
+
+def _clear_track_sync_cache(item_dir: Path, track_number: int) -> None:
+    sync_dir = item_dir / "sync_cache"
+    if sync_dir.is_dir():
+        for path in sync_dir.glob(f"{track_number:02d}-*"):
+            path.unlink(missing_ok=True)
+
+
+def _invalidate_track_audio(item_dir: Path, track_number: int, audio_path: Path | None) -> None:
+    """Borra el audio y la caché de sincronización de una pista (p. ej. un vídeo equivocado)."""
+    if audio_path is not None:
+        audio_path.unlink(missing_ok=True)
+    _clear_track_sync_cache(item_dir, track_number)
+
+
 def sync_item_track(
     item_id: str,
     track_number: int,
@@ -1464,9 +1546,23 @@ def sync_item_track(
 
     yt_title = "(caché)"
     yt_channel = "(caché)"
-    if mp3_path.exists() and not force_download and not explicit_url:
-        print(f"Audio en caché: {mp3_path.name}")
-    else:
+    needs_download = force_download or bool(explicit_url) or not mp3_path.exists()
+    if not needs_download:
+        cached_duration = probe_duration(mp3_path)
+        if cached_duration > MAX_TRACK_DURATION_S:
+            print(
+                f"Audio en caché inválido ({format_ts(cached_duration)}); "
+                "se elimina y se vuelve a buscar."
+            )
+            _invalidate_track_audio(item_dir, track_number, mp3_path)
+            if existing_path and existing_path != mp3_path:
+                existing_path.unlink(missing_ok=True)
+            needs_download = True
+        else:
+            print(f"Audio en caché: {mp3_path.name}")
+
+    url: str | None = None
+    if needs_download:
         if explicit_url:
             url = explicit_url
             yt_title = url
@@ -1481,16 +1577,22 @@ def sync_item_track(
                 f"Audio seleccionado: {yt_title} | canal: {yt_channel} "
                 f"| duración: {cand.get('duration')}s | {url}"
             )
-        download_audio(url, mp3_path, force=force_download or bool(explicit_url), quality=audio_quality)
+        download_audio(url, mp3_path, force=True, quality=audio_quality)
+        _clear_track_sync_cache(item_dir, track_number)
 
     duration = probe_duration(mp3_path)
     print(f"Duración exacta: {format_ts(duration)} ({duration:.2f}s)")
     if duration > MAX_TRACK_DURATION_S and not explicit_url:
+        _invalidate_track_audio(item_dir, track_number, mp3_path)
         raise RuntimeError(
             f"El audio descargado para '{title}' dura {format_ts(duration)}: parece un vídeo "
             f"equivocado (máximo {format_ts(MAX_TRACK_DURATION_S)}). "
-            "Borra el audio de la pista o sincronízala con una URL correcta de YouTube."
+            "Se ha borrado el archivo inválido; indícale una URL de YouTube correcta."
         )
+    if url:
+        track["sourceUrl"] = url
+        track["sourceTitle"] = yt_title
+        track["sourceChannel"] = yt_channel
 
     if progress_cb:
         progress_cb("syncing", f"{step_idx}/{step_total} · Sincronizando letra ({provider_label}): {title}", step_idx, step_total)
@@ -1819,19 +1921,49 @@ def transcribe_item_track_draft(
     else:
         mp3_path = item_dir / "audio" / f"{track_number:02d}-{slug}.mp3"
 
-    if not mp3_path.is_file() or explicit_url:
+    needs_download = bool(explicit_url) or not mp3_path.is_file()
+    if not needs_download:
+        cached_duration = probe_duration(mp3_path)
+        if cached_duration > MAX_TRACK_DURATION_S:
+            print(
+                f"Audio en caché inválido ({format_ts(cached_duration)}); "
+                "se elimina y se vuelve a buscar."
+            )
+            _invalidate_track_audio(item_dir, track_number, mp3_path)
+            if existing_path and existing_path != mp3_path:
+                existing_path.unlink(missing_ok=True)
+            needs_download = True
+
+    url: str | None = None
+    yt_title = "(caché)"
+    yt_channel = "(caché)"
+    if needs_download:
         if progress_cb:
             progress_cb("syncing", f"Descargando audio: {title}", 1, 2)
-        url = explicit_url or search_youtube_url(artist, album_title, title)["resolved_url"]
-        download_audio(url, mp3_path, force=bool(explicit_url), quality=audio_quality)
+        if explicit_url:
+            url = explicit_url
+            yt_title = url
+            yt_channel = "URL explícita"
+        else:
+            cand = search_youtube_url(artist, album_title, title)
+            url = cand["resolved_url"]
+            yt_title = cand.get("title") or title
+            yt_channel = cand.get("channel") or cand.get("uploader") or "?"
+        download_audio(url, mp3_path, force=True, quality=audio_quality)
+        _clear_track_sync_cache(item_dir, track_number)
 
     duration = probe_duration(mp3_path)
     if duration > MAX_TRACK_DURATION_S and not explicit_url:
+        _invalidate_track_audio(item_dir, track_number, mp3_path)
         raise RuntimeError(
             f"El audio descargado para '{title}' dura {format_ts(duration)}: parece un vídeo "
             f"equivocado (máximo {format_ts(MAX_TRACK_DURATION_S)}). "
-            "Borra el audio de la pista o transcríbela con una URL correcta."
+            "Se ha borrado el archivo inválido; indícale una URL de YouTube correcta."
         )
+    if url:
+        track["sourceUrl"] = url
+        track["sourceTitle"] = yt_title
+        track["sourceChannel"] = yt_channel
     if progress_cb:
         progress_cb("transcribing", f"Transcribiendo ({provider_label}): {title}", 2, 2)
 
