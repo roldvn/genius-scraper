@@ -99,8 +99,12 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   backBtn.type = "button";
   backBtn.className = "back-lib-btn";
   backBtn.title = "Volver a la biblioteca";
+  backBtn.setAttribute("aria-label", "Volver a la biblioteca");
   backBtn.appendChild(icon("arrowLeft", 15));
-  backBtn.appendChild(document.createTextNode("Biblioteca"));
+  const backLabel = document.createElement("span");
+  backLabel.className = "back-lib-label";
+  backLabel.textContent = "Biblioteca";
+  backBtn.appendChild(backLabel);
 
   const railCover = document.createElement("div");
   railCover.className = "rail-cover";
@@ -141,9 +145,13 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   tracklistBtn.type = "button";
   tracklistBtn.className = "rail-toggle";
   tracklistBtn.title = "Atajo: L";
+  tracklistBtn.setAttribute("aria-label", "Tracklist");
   tracklistBtn.hidden = isSingle;
   tracklistBtn.appendChild(icon("listMusic", 15));
-  tracklistBtn.appendChild(document.createTextNode("Tracklist"));
+  const tracklistLabel = document.createElement("span");
+  tracklistLabel.className = "rail-toggle-label";
+  tracklistLabel.textContent = "Tracklist";
+  tracklistBtn.appendChild(tracklistLabel);
 
   const shareBtn = document.createElement("button");
   shareBtn.type = "button";

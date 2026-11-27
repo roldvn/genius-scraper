@@ -86,11 +86,10 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   queryInput.placeholder = "Ej: Cuervos bby demon, Rosalía Motomami...";
 
   const searchOptionsRow = document.createElement("div");
-  searchOptionsRow.className = "search-bar-row";
+  searchOptionsRow.className = "search-bar-row search-options-row";
 
   const sourceSelect = document.createElement("select");
-  sourceSelect.className = "field-select";
-  sourceSelect.style.width = "190px";
+  sourceSelect.className = "field-select search-source-select";
   [
     ["all", "Todo (Genius + SoundCloud)"],
     ["genius", "Genius"],
@@ -104,8 +103,7 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   });
 
   const kindSelect = document.createElement("select");
-  kindSelect.className = "field-select";
-  kindSelect.style.width = "140px";
+  kindSelect.className = "field-select search-kind-select";
   [
     ["all", "Todo"],
     ["album", "Álbumes"],

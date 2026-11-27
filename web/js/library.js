@@ -238,8 +238,13 @@ export function mountLibrary(container, callbacks) {
       const openBtn = document.createElement("button");
       openBtn.type = "button";
       openBtn.className = "card-action-btn is-accent";
+      openBtn.setAttribute("aria-label", `Abrir ${item.title}`);
+      openBtn.title = "Abrir";
       openBtn.appendChild(icon("play", 13));
-      openBtn.appendChild(document.createTextNode("Abrir"));
+      const openLabel = document.createElement("span");
+      openLabel.className = "card-action-label";
+      openLabel.textContent = "Abrir";
+      openBtn.appendChild(openLabel);
       openBtn.addEventListener("click", () => navigateToItem(item.id));
       actions.appendChild(openBtn);
 
@@ -255,8 +260,13 @@ export function mountLibrary(container, callbacks) {
         const syncBtn = document.createElement("button");
         syncBtn.type = "button";
         syncBtn.className = "card-action-btn";
+        syncBtn.setAttribute("aria-label", "Sincronizar audio");
+        syncBtn.title = "Sincronizar audio";
         syncBtn.appendChild(icon("sparkles", 13));
-        syncBtn.appendChild(document.createTextNode("Sync"));
+        const syncLabel = document.createElement("span");
+        syncLabel.className = "card-action-label";
+        syncLabel.textContent = "Sync";
+        syncBtn.appendChild(syncLabel);
         syncBtn.addEventListener("click", () => onSyncItem(item));
         actions.appendChild(syncBtn);
       }

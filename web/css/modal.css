@@ -128,6 +128,14 @@
   gap: 8px;
 }
 
+.search-source-select {
+  width: 190px;
+}
+
+.search-kind-select {
+  width: 140px;
+}
+
 .search-results {
   display: flex;
   flex-direction: column;
@@ -397,6 +405,15 @@
   .field-row,
   .provider-grid {
     grid-template-columns: 1fr;
+  }
+
+  .search-options-row {
+    flex-wrap: wrap;
+  }
+
+  .search-options-row .field-select {
+    flex: 1 1 100%;
+    width: 100%;
   }
 }
 

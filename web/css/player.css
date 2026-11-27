@@ -176,14 +176,44 @@
 }
 
 @media (max-width: 600px) {
+  .top-rail {
+    padding: 10px 12px 8px;
+    gap: 8px;
+  }
+
+  .rail-left {
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 8px;
+  }
+
+  .back-lib-btn,
+  .rail-toggle,
   .rail-share-btn {
     width: 38px;
     height: 38px;
     padding: 0;
   }
 
+  .back-lib-label,
+  .rail-toggle-label,
   .rail-share-label {
     display: none;
+  }
+
+  .rail-cover {
+    width: 32px;
+    height: 32px;
+  }
+
+  .brand-btn {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none;
+  }
+
+  .brand-album {
+    font-size: 0.88rem;
   }
 }
 
@@ -1058,4 +1088,33 @@
 
 .full-line .lyric-word.is-active-word {
   color: var(--accent);
+}
+
+@media (max-width: 600px) {
+  .top-rail {
+    padding: 10px 12px 8px;
+  }
+
+  .player-dock {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto auto;
+    gap: 8px;
+    padding: 10px 14px 12px;
+  }
+
+  .dock-now {
+    grid-column: 1 / -1;
+    grid-row: 1 / 2;
+  }
+
+  .dock-tools {
+    grid-column: 1 / -1;
+    grid-row: 2 / 3;
+    justify-content: flex-start;
+  }
+
+  .dock-center {
+    grid-column: 1 / -1;
+    grid-row: 3 / 4;
+  }
 }

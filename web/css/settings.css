@@ -183,7 +183,9 @@
   .settings-nav {
     position: static;
     flex-direction: row;
-    overflow-x: auto;
+    flex-wrap: wrap;
+    overflow: visible;
+    gap: 6px;
     padding-bottom: 4px;
   }
 
