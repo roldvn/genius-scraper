@@ -15,6 +15,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "provider": "groq",
         "groqApiKey": "",
         "groqModel": "whisper-large-v3",
+        "groqTextModel": "openai/gpt-oss-120b",
         "openaiBaseUrl": "https://api.openai.com/v1",
         "openaiApiKey": "",
         "openaiModel": "whisper-1",
@@ -89,6 +90,7 @@ def _sanitize_settings(raw: dict) -> dict:
     if w.get("localComputeType") not in VALID_COMPUTE_TYPES:
         w["localComputeType"] = "auto"
     w["groqModel"] = str(w.get("groqModel") or "whisper-large-v3").strip()
+    w["groqTextModel"] = str(w.get("groqTextModel") or "openai/gpt-oss-120b").strip()
     w["openaiBaseUrl"] = str(w.get("openaiBaseUrl") or "https://api.openai.com/v1").strip().rstrip("/")
     w["openaiModel"] = str(w.get("openaiModel") or "whisper-1").strip()
     w["groqApiKey"] = str(w.get("groqApiKey") or "").strip()

@@ -6,7 +6,7 @@ from genius_scraper.library import (
     list_items,
     migrate_legacy_angel_mercado,
 )
-from genius_scraper.sync import sync_item_all, sync_item_track
+from genius_scraper.sync import backfill_word_timings, sync_item_all, sync_item_track
 from server import run_server
 
 
@@ -46,6 +46,12 @@ def main() -> None:
 
     p_mig = sub.add_parser("migrate", help="Migra Ángel Mercado desde archivos heredados")
     p_mig.add_argument("--no-cover", action="store_true", help="No descargar portada desde Genius")
+
+    p_words = sub.add_parser(
+        "backfill-words",
+        help="Añade timings por palabra a las pistas existentes (no re-transcribe)",
+    )
+    p_words.add_argument("--item", type=str, default=None, help="ID de un ítem concreto")
 
     args = parser.parse_args()
 
@@ -102,6 +108,12 @@ def main() -> None:
             print(f"Migrado: {res['id']} ({res['syncedTrackCount']}/{res['trackCount']} pistas sync, portada={res['cover']})")
         else:
             print("No había datos heredados pendientes de migrar.")
+    elif args.command == "backfill-words":
+        res = backfill_word_timings(args.item)
+        print(
+            f"Actualizados {res['items']} ítems y {res['tracks']} pistas · "
+            f"con caché Whisper: {res['with_cache']} · proporcional: {res['proportional']}"
+        )
 
 
 if __name__ == "__main__":

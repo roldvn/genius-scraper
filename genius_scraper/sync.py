@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 from pathlib import Path
@@ -28,6 +29,16 @@ ITEMS_DIR = BASE_DIR / "library" / "items"
 GROQ_API_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MODEL = "whisper-large-v3"
 _LOCAL_MODEL_CACHE: dict[tuple[str, str, str, str], object] = {}
+
+# Una canción normal nunca dura 5 horas: por encima de este límite asumimos que
+# el resultado de YouTube es un vídeo equivocado (película, directo, mix...).
+MAX_TRACK_DURATION_S = 15 * 60.0
+MIN_TRACK_DURATION_S = 45.0
+YT_SEARCH_MIN_SCORE = 60.0
+
+# Groq/OpenAI rechazan ficheros > 25 MB (HTTP 413). Troceamos por debajo.
+MAX_WHISPER_UPLOAD_BYTES = 24 * 1024 * 1024
+WHISPER_CHUNK_SECONDS = 10 * 60.0
 
 SPANISH_CONTRACTIONS = {
     "pa": "para",
@@ -154,6 +165,29 @@ def tokenize_lyric_line(text: str) -> list[tuple[str, bool]]:
     return tokens
 
 
+_TITLE_STOPWORDS = {
+    "the", "and", "with", "feat", "ft", "esp", "official", "video", "audio",
+    "lyrics", "lyric", "music", "remastered", "version", "single", "album",
+    "del", "los", "las", "que", "con", "por", "para", "una", "uno", "como",
+}
+
+
+def _significant_title_tokens(text: str) -> set[str]:
+    """Tokens ASCII relevantes del título (ignora stopwords, 'feat' y no-ASCII)."""
+    norm = strip_accents((text or "").lower())
+    tokens = re.findall(r"[a-z0-9]+", norm)
+    return {t for t in tokens if len(t) >= 3 and t not in _TITLE_STOPWORDS}
+
+
+def title_match_ratio(title: str, cand_title: str) -> float:
+    """Proporción de tokens del título que aparecen en el título candidato (0–1)."""
+    title_tokens = _significant_title_tokens(title)
+    if not title_tokens:
+        return 1.0
+    cand_tokens = _significant_title_tokens(cand_title)
+    return len(title_tokens & cand_tokens) / len(title_tokens)
+
+
 def score_youtube_candidate(entry: dict, artist: str, title: str) -> float:
     """Puntúa resultados de yt-dlp priorizando audio oficial."""
     cand_title = (entry.get("title") or "").lower()
@@ -164,7 +198,12 @@ def score_youtube_candidate(entry: dict, artist: str, title: str) -> float:
     cand_norm = strip_accents(cand_title)
     artist_norm = strip_accents(artist.lower())
 
-    score = 0.0
+    match = title_match_ratio(title, cand_title)
+    # Si el candidato no menciona el título, es otra canción: descartarlo.
+    if _significant_title_tokens(title) and match < 0.25:
+        return -1e9
+
+    score = 40.0 * match
     if "topic" in channel and artist_norm in strip_accents(channel):
         score += 130.0
     elif artist_norm in strip_accents(channel):
@@ -182,60 +221,110 @@ def score_youtube_candidate(entry: dict, artist: str, title: str) -> float:
         "karaoke", "nightcore", "8d", "live", "en vivo", "concierto",
         "reaction", "reaccion", "tutorial", "lyrics video fan", "sped up",
         "full album", "album completo", "disco completo", "playlist",
+        "pelicula", "película", "movie", "film", "documentary", "documental",
+        "podcast", "interview", "entrevista", "mix", "compilation",
+        "recopilatorio", "horas", "hours", "1 hour", "2 hours", "3 hours",
+        "directo completo", "live at", "session", "sessions",
     ]
     for bad in bad_terms:
         if bad in cand_norm:
             score -= 150.0
 
-    if 60 <= duration <= 420:
-        score += 50.0
-    elif duration and (duration < 45 or duration > 480):
-        score -= 100.0
+    if duration:
+        if duration < MIN_TRACK_DURATION_S or duration > MAX_TRACK_DURATION_S:
+            return -1e9
+        if 60 <= duration <= 420:
+            score += 50.0
+    else:
+        score -= 20.0
 
     return score
 
 
-def search_youtube_url(artist: str, album: str, title: str) -> dict:
-    """Busca el audio oficial en YouTube usando yt-dlp."""
-    queries = []
-    if album:
-        queries.append(f"ytsearch5:{artist} {title} {album}")
-    queries.append(f"ytsearch5:{artist} {title}")
+def _yt_search_entries(query: str, limit: int = 8) -> list[dict]:
+    """Devuelve las entradas JSON de una búsqueda de yt-dlp (sin descargar)."""
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "yt_dlp", "--js-runtimes", "node",
+            "--flat-playlist", "--no-warnings", "--dump-json",
+            f"ytsearch{limit}:{query}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    entries: list[dict] = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return entries
 
-    best_entry = None
+
+def search_youtube_url(artist: str, album: str, title: str) -> dict:
+    """Busca el audio oficial en YouTube probando varias consultas y validando duración."""
+    artist = (artist or "").strip()
+    album = (album or "").strip()
+    title = (title or "").strip()
+
+    raw_queries = [
+        f"{artist} {title} {album}",
+        f"{artist} - {title}",
+        f"{artist} {title}",
+        f"{title} {artist}",
+        f"{artist}",
+        f"{title}",
+    ]
+    queries: list[str] = []
+    for q in raw_queries:
+        q = re.sub(r"\s+", " ", q).strip()
+        if q and q.lower() not in {x.lower() for x in queries}:
+            queries.append(q)
+
+    best_entry: dict | None = None
     best_score = -1e9
+    saw_any = False
 
     for query in queries:
-        proc = subprocess.run(
-            [sys.executable, "-m", "yt_dlp", "--js-runtimes", "node", "--flat-playlist", "--dump-json", query],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            continue
-        for line in proc.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        entries = _yt_search_entries(query)
+        if entries:
+            saw_any = True
+        for entry in entries:
             sc = score_youtube_candidate(entry, artist, title)
             if sc > best_score:
                 best_score = sc
                 best_entry = entry
-        if best_entry and best_score >= 120:
+        # Canal del artista + título correcto: no hace falta seguir buscando.
+        if best_entry and best_score >= 150:
             break
 
-    if not best_entry:
-        raise RuntimeError(f"No se encontró audio en YouTube para '{artist} - {title}'.")
+    if not best_entry or best_score < YT_SEARCH_MIN_SCORE:
+        rango = f"{format_ts(MIN_TRACK_DURATION_S)}–{format_ts(MAX_TRACK_DURATION_S)}"
+        if saw_any:
+            raise RuntimeError(
+                f"Ningún resultado de YouTube para '{artist} - {title}' parece la canción "
+                f"(duración esperada {rango}). Indica una URL explícita si la conoces."
+            )
+        raise RuntimeError(
+            f"No se encontró audio en YouTube para '{artist} - {title}'. "
+            "YouTube no devolvió resultados; reintenta o usa una URL explícita."
+        )
 
     url = best_entry.get("webpage_url") or best_entry.get("url")
     if url and not url.startswith("http"):
         url = f"https://www.youtube.com/watch?v={url}"
     best_entry["resolved_url"] = url
+    print(
+        f"  Candidato elegido (score {best_score:.0f}): "
+        f"{best_entry.get('title')} | {best_entry.get('channel') or best_entry.get('uploader')} "
+        f"| {best_entry.get('duration')}s"
+    )
     return best_entry
 
 
@@ -324,6 +413,59 @@ def slice_audio_window(source_16k: Path, start: float, end: float, out_mp3: Path
     return out_mp3
 
 
+def _transcribe_http_whisper_chunked(
+    audio_path: Path,
+    api_url: str,
+    api_key: str,
+    model: str,
+    prompt: str = "",
+    language: str | None = None,
+    temperature: str = "0",
+) -> dict:
+    """Trocea audios grandes para no superar el límite de subida del proveedor."""
+    duration = probe_duration(audio_path)
+    merged: dict = {"text": "", "words": [], "segments": []}
+    text_parts: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="whisper-chunks-") as tmpdir:
+        start = 0.0
+        idx = 0
+        while start < duration:
+            end = min(start + WHISPER_CHUNK_SECONDS, duration)
+            chunk_path = Path(tmpdir) / f"chunk-{idx:03d}.mp3"
+            slice_audio_window(audio_path, start, end, chunk_path)
+            resp = _transcribe_http_whisper(
+                chunk_path,
+                api_url=api_url,
+                api_key=api_key,
+                model=model,
+                prompt=prompt,
+                language=language,
+                temperature=temperature,
+            )
+            if resp.get("text"):
+                text_parts.append(resp["text"].strip())
+            for w in resp.get("words") or []:
+                merged["words"].append({
+                    **w,
+                    "start": float(w.get("start", 0.0)) + start,
+                    "end": float(w.get("end", 0.0)) + start,
+                })
+            for seg in resp.get("segments") or []:
+                merged["segments"].append({
+                    **seg,
+                    "start": float(seg.get("start", 0.0)) + start,
+                    "end": float(seg.get("end", 0.0)) + start,
+                })
+            if resp.get("language"):
+                merged["language"] = resp["language"]
+            start = end
+            idx += 1
+
+    merged["text"] = " ".join(p for p in text_parts if p)
+    return merged
+
+
 def _transcribe_http_whisper(
     audio_path: Path,
     api_url: str,
@@ -334,6 +476,24 @@ def _transcribe_http_whisper(
     temperature: str = "0",
 ) -> dict:
     """Transcribe usando un endpoint compatible con OpenAI Whisper API (Groq / OpenAI / local)."""
+    try:
+        if audio_path.stat().st_size > MAX_WHISPER_UPLOAD_BYTES:
+            print(
+                f"  Audio grande ({audio_path.stat().st_size / 1024 / 1024:.1f} MB); "
+                "troceando para Whisper..."
+            )
+            return _transcribe_http_whisper_chunked(
+                audio_path,
+                api_url=api_url,
+                api_key=api_key,
+                model=model,
+                prompt=prompt,
+                language=language,
+                temperature=temperature,
+            )
+    except OSError:
+        pass
+
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     data: list[tuple[str, str]] = [
         ("model", model),
@@ -651,6 +811,135 @@ def extract_words(whisper_json: dict, offset: float = 0.0) -> list[dict]:
             w_start = s_start + idx * step
             words.append({"word": tok, "start": w_start, "end": w_start + step})
     return filter_whisper_bursts(words)
+
+
+def _word_token_key(token: str) -> str:
+    key = re.sub(r"[^0-9a-záéíóúñü]+", "", strip_accents((token or "").lower()))
+    return key or (token or "").strip().lower()
+
+
+def _proportional_word_timings(tokens: list[str], start: float, end: float) -> list[dict]:
+    """Reparte el tiempo del verso entre sus palabras cuando no hay datos de Whisper."""
+    if not tokens:
+        return []
+    span = max(0.1, float(end) - float(start))
+    weights = [max(1, len(_word_token_key(t))) for t in tokens]
+    total = sum(weights) or len(tokens)
+    timings: list[dict] = []
+    cursor = float(start)
+    for token, weight in zip(tokens, weights):
+        duration = span * (weight / total)
+        word_end = min(float(end), cursor + duration)
+        if word_end <= cursor:
+            word_end = cursor + 0.05
+        timings.append({"text": token, "start": round(cursor, 3), "end": round(word_end, 3)})
+        cursor = word_end
+    return timings
+
+
+def build_line_word_timings(
+    line_text: str,
+    start: float,
+    end: float,
+    whisper_words: list[dict] | None = None,
+) -> list[dict]:
+    """Timings por palabra del texto mostrado, alineados con Whisper cuando es posible."""
+    tokens = (line_text or "").split()
+    if not tokens:
+        return []
+    if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or end <= start:
+        return []
+    if not whisper_words:
+        return _proportional_word_timings(tokens, start, end)
+
+    window = [
+        w
+        for w in whisper_words
+        if float(w.get("end", 0.0)) >= start - 0.25
+        and float(w.get("start", 0.0)) <= end + 0.25
+    ]
+    if not window:
+        return _proportional_word_timings(tokens, start, end)
+
+    left = [_word_token_key(t) for t in tokens]
+    right = [_word_token_key(str(w.get("word", ""))) for w in window]
+    matcher = difflib.SequenceMatcher(None, left, right, autojunk=False)
+    mapped: list[dict | None] = [None] * len(tokens)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag != "equal":
+            continue
+        for offset in range(i2 - i1):
+            mapped[i1 + offset] = window[j1 + offset]
+
+    if all(word is None for word in mapped):
+        return _proportional_word_timings(tokens, start, end)
+
+    bounds: list[tuple[float, float] | None] = [None] * len(tokens)
+    for idx, word in enumerate(mapped):
+        if word is None:
+            continue
+        w_start = max(float(start), min(float(word.get("start", start)), float(end)))
+        w_end = max(w_start + 0.05, min(float(word.get("end", w_start)), float(end)))
+        bounds[idx] = (w_start, w_end)
+
+    n = len(tokens)
+    first = next(i for i, bound in enumerate(bounds) if bound is not None)
+    if first > 0:
+        head = _proportional_word_timings(tokens[:first], start, bounds[first][0])
+        for offset, item in enumerate(head):
+            bounds[offset] = (item["start"], item["end"])
+
+    last = max(i for i, bound in enumerate(bounds) if bound is not None)
+    if last < n - 1:
+        tail = _proportional_word_timings(tokens[last + 1 :], bounds[last][1], end)
+        for offset, item in enumerate(tail):
+            bounds[last + 1 + offset] = (item["start"], item["end"])
+
+    idx = 0
+    while idx < n:
+        if bounds[idx] is not None:
+            idx += 1
+            continue
+        j = idx
+        while j < n and bounds[j] is None:
+            j += 1
+        gap_start = bounds[idx - 1][1] if idx > 0 and bounds[idx - 1] else start
+        gap_end = bounds[j][0] if j < n and bounds[j] else end
+        if gap_end <= gap_start:
+            gap_end = min(float(end), gap_start + 0.05 * (j - idx))
+        chunk = _proportional_word_timings(
+            tokens[idx:j], gap_start, max(gap_start + 0.05, gap_end)
+        )
+        for offset, item in enumerate(chunk):
+            bounds[idx + offset] = (item["start"], item["end"])
+        idx = j
+
+    timings: list[dict] = []
+    cursor = float(start)
+    for token, bound in zip(tokens, bounds):
+        word_start, word_end = bound if bound else (cursor, cursor + 0.05)
+        word_start = max(cursor, float(word_start))
+        word_end = max(word_start + 0.05, float(word_end))
+        if word_end > end:
+            word_end = max(word_start, float(end))
+        timings.append(
+            {"text": token, "start": round(word_start, 3), "end": round(word_end, 3)}
+        )
+        cursor = word_end
+    return timings
+
+
+def attach_word_timings(lines: list[dict], whisper_words: list[dict] | None = None) -> list[dict]:
+    """Añade timings por palabra a cada verso (Whisper si hay, si no reparto proporcional)."""
+    for line in lines or []:
+        start = line.get("start")
+        end = line.get("end")
+        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+            continue
+        line["words"] = build_line_word_timings(
+            line.get("text", ""), float(start), float(end), whisper_words
+        )
+    return lines
 
 
 def align_lines_to_words(
@@ -1192,10 +1481,16 @@ def sync_item_track(
                 f"Audio seleccionado: {yt_title} | canal: {yt_channel} "
                 f"| duración: {cand.get('duration')}s | {url}"
             )
-        download_audio(url, mp3_path, force=force_download, quality=audio_quality)
+        download_audio(url, mp3_path, force=force_download or bool(explicit_url), quality=audio_quality)
 
     duration = probe_duration(mp3_path)
     print(f"Duración exacta: {format_ts(duration)} ({duration:.2f}s)")
+    if duration > MAX_TRACK_DURATION_S and not explicit_url:
+        raise RuntimeError(
+            f"El audio descargado para '{title}' dura {format_ts(duration)}: parece un vídeo "
+            f"equivocado (máximo {format_ts(MAX_TRACK_DURATION_S)}). "
+            "Borra el audio de la pista o sincronízala con una URL correcta de YouTube."
+        )
 
     if progress_cb:
         progress_cb("syncing", f"{step_idx}/{step_total} · Sincronizando letra ({provider_label}): {title}", step_idx, step_total)
@@ -1238,6 +1533,7 @@ def sync_item_track(
     )
 
     calibrated = finalize_timestamps(track["lines"], alignments, pass_used, duration)
+    attach_word_timings(calibrated, words_p1)
 
     print("\n" + "=" * 96)
     print(f"CALIBRACIÓN {track_number:02d}. {title} ({len(calibrated)} versos)")
@@ -1263,6 +1559,7 @@ def sync_item_track(
             "start": item["start"],
             "end": item["end"],
             "confidence": item["confidence"],
+            "words": item.get("words") or [],
         }
         for item in calibrated
     ]
@@ -1315,22 +1612,97 @@ def sync_item_all(
     ]
 
     summary: list[dict] = []
+    errors: list[dict] = []
     total = len(target_tracks)
     for idx, t in enumerate(target_tracks, start=1):
         num = t["number"]
         print(f"\n>>> Sincronizando pista {num:02d} ({idx}/{total})...")
-        stats = sync_item_track(
-            item_id=item_id,
-            track_number=num,
-            force_download=force_download,
-            force_transcribe=force_transcribe,
-            progress_cb=progress_cb,
-            step_idx=idx,
-            step_total=total,
-        )
-        summary.append(stats)
+        try:
+            stats = sync_item_track(
+                item_id=item_id,
+                track_number=num,
+                force_download=force_download,
+                force_transcribe=force_transcribe,
+                progress_cb=progress_cb,
+                step_idx=idx,
+                step_total=total,
+            )
+            summary.append(stats)
+        except Exception as exc:  # noqa: BLE001 - una pista mala no debe tumbar el álbum
+            print(f"!!! Pista {num:02d} falló: {exc}")
+            errors.append({"track": num, "title": t.get("title"), "error": str(exc)})
+            if progress_cb:
+                progress_cb(
+                    "syncing",
+                    f"{idx}/{total} · Falló pista {num:02d}: {exc}",
+                    idx,
+                    total,
+                )
 
-    return summary
+    return {"summary": summary, "errors": errors}
+
+
+def backfill_word_timings(item_id: str | None = None) -> dict:
+    """Añade timings por palabra a pistas ya guardadas sin re-transcribir (usa caché pass1)."""
+    if item_id:
+        item_dirs = [ITEMS_DIR / item_id]
+    elif ITEMS_DIR.is_dir():
+        item_dirs = sorted(p for p in ITEMS_DIR.iterdir() if (p / "meta.json").is_file())
+    else:
+        item_dirs = []
+
+    items_updated = 0
+    tracks_total = 0
+    with_cache = 0
+    proportional = 0
+
+    for item_dir in item_dirs:
+        meta_path = item_dir / "meta.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            item_data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+
+        changed = False
+        for track in item_data.get("tracks", []):
+            lines = track.get("lines") or []
+            if not lines:
+                continue
+            number = track.get("number", 1)
+            cache_dir = item_dir / "sync_cache"
+            candidates = (
+                sorted(cache_dir.glob(f"{number:02d}-*-pass1.json"))
+                if cache_dir.is_dir()
+                else []
+            )
+            words = None
+            if candidates:
+                try:
+                    resp = json.loads(candidates[0].read_text(encoding="utf-8"))
+                    words = extract_words(resp)
+                    if words:
+                        with_cache += 1
+                except (OSError, json.JSONDecodeError):
+                    words = None
+            if not words:
+                proportional += 1
+            attach_word_timings(lines, words)
+            track["lines"] = lines
+            tracks_total += 1
+            changed = True
+
+        if changed:
+            _atomic_write_json(meta_path, item_data)
+            items_updated += 1
+
+    return {
+        "items": items_updated,
+        "tracks": tracks_total,
+        "with_cache": with_cache,
+        "proportional": proportional,
+    }
 
 
 def _split_words_into_lines(words: list[dict], max_words: int = 12, pause_gap: float = 0.45) -> list[dict]:
@@ -1405,6 +1777,7 @@ def whisper_response_to_draft_lines(resp: dict, duration: float) -> list[dict]:
             "end": round(en, 3),
             "confidence": 0.85,
         })
+    attach_word_timings(out, words)
     return out
 
 
@@ -1453,6 +1826,12 @@ def transcribe_item_track_draft(
         download_audio(url, mp3_path, force=bool(explicit_url), quality=audio_quality)
 
     duration = probe_duration(mp3_path)
+    if duration > MAX_TRACK_DURATION_S and not explicit_url:
+        raise RuntimeError(
+            f"El audio descargado para '{title}' dura {format_ts(duration)}: parece un vídeo "
+            f"equivocado (máximo {format_ts(MAX_TRACK_DURATION_S)}). "
+            "Borra el audio de la pista o transcríbela con una URL correcta."
+        )
     if progress_cb:
         progress_cb("transcribing", f"Transcribiendo ({provider_label}): {title}", 2, 2)
 

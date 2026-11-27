@@ -33,6 +33,7 @@ from genius_scraper.sync import (
     download_audio,
     probe_duration,
     sync_item_track,
+    title_match_ratio,
     transcribe_item_track_draft,
 )
 from genius_scraper.utils import (
@@ -167,6 +168,8 @@ def _find_genius_lyrics_for_track(artist: str, title: str) -> tuple[list[dict], 
         for h in hits:
             h_url = h.get("url")
             if not h_url:
+                continue
+            if title_match_ratio(title, h.get("title") or "") < 0.5:
                 continue
             h_html = fetch_html(h_url)
             h_raw = parse_html_to_lyrics(h_html) if h_html else ""
@@ -388,11 +391,17 @@ def add_from_media_url(
 
     if ready and sync_audio and to_sync:
         for idx in to_sync:
-            sync_item_track(item_id, idx, progress_cb=progress_cb, step_idx=idx, step_total=total)
+            try:
+                sync_item_track(item_id, idx, progress_cb=progress_cb, step_idx=idx, step_total=total)
+            except Exception as exc:  # noqa: BLE001 - no abortar el álbum por una pista
+                print(f"!!! Falló la sincronización de la pista {idx}: {exc}")
 
     if ready and transcribe_if_missing and to_transcribe:
         for idx in to_transcribe:
-            transcribe_item_track_draft(item_id, idx, progress_cb=progress_cb)
+            try:
+                transcribe_item_track_draft(item_id, idx, progress_cb=progress_cb)
+            except Exception as exc:  # noqa: BLE001
+                print(f"!!! Falló la transcripción de la pista {idx}: {exc}")
 
     return get_item(item_id)
 

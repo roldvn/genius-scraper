@@ -21,13 +21,15 @@ def main() -> None:
         parser.error("Debes indicar --track <n> o --all.")
 
     if args.all:
-        summary = sync_item_all(
+        result = sync_item_all(
             item_id=args.item,
             start_track=args.start_track,
             only_unsynced=args.only_unsynced,
             force_download=args.force_download,
             force_transcribe=args.force_transcribe,
         )
+        summary = result.get("summary", [])
+        errors = result.get("errors", [])
         print("\n" + "=" * 108)
         print(f"RESUMEN SINCRONIZACIÓN ({args.item})")
         print("=" * 108)
@@ -41,6 +43,10 @@ def main() -> None:
                 f"{ancl:>8} | {s['pass2_rescued']:3d} | {s['avg_conf']:.2f} | {s['anomalies']:4d} | "
                 f"{s['channel']} — {s['yt_title']}"
             )
+        if errors:
+            print("\nPISTAS CON ERROR:")
+            for e in errors:
+                print(f"  {e['track']:02d}. {e['title']}: {e['error']}")
     else:
         sync_item_track(
             item_id=args.item,

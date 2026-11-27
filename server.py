@@ -12,6 +12,8 @@ from genius_scraper.client import search_genius
 from genius_scraper.covers import clear_spotify_token_cache
 from genius_scraper.importers import add_from_local_audio, import_from_url
 from genius_scraper.jobs import job_manager
+from genius_scraper.llm import format_lyrics_with_groq
+from genius_scraper.media_search import search_media
 from genius_scraper.library import (
     add_album,
     add_song,
@@ -22,6 +24,7 @@ from genius_scraper.library import (
     get_item,
     get_track_genius_diff,
     list_items,
+    lines_to_raw_text,
     migrate_legacy_angel_mercado,
     refresh_item_cover,
     refresh_track_genius_lyrics,
@@ -58,6 +61,17 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Genius Scraper — Biblioteca", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+
+@app.middleware("http")
+async def no_cache_app_shell(request, call_next):
+    """Evita que el navegador sirva CSS/JS/HTML viejos tras un cambio."""
+    response = await call_next(request)
+    if request.url.path.startswith("/static/") or request.url.path == "/":
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
 
 
 class AddAlbumRequest(BaseModel):
@@ -110,6 +124,10 @@ class TimedLinesRequest(BaseModel):
 class TranscribeTrackRequest(BaseModel):
     youtubeUrl: str | None = None
     forceTranscribe: bool = False
+
+
+class FormatLyricsRequest(BaseModel):
+    rawText: str | None = None
 
 
 class ImportUrlRequest(BaseModel):
@@ -343,6 +361,42 @@ def api_save_timed_lines(item_id: str, track_number: int, body: TimedLinesReques
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@app.post("/api/items/{item_id}/tracks/{track_number}/format-lyrics")
+def api_format_lyrics(
+    item_id: str,
+    track_number: int,
+    body: FormatLyricsRequest | None = Body(default=None),
+) -> dict:
+    try:
+        validate_item_id(item_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    item = get_item(item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Ítem no encontrado.")
+    track = next((t for t in item.get("tracks", []) if t.get("number") == track_number), None)
+    if not track:
+        raise HTTPException(status_code=404, detail=f"Pista {track_number} no encontrada.")
+
+    raw_text = ((body.rawText if body else None) or "").strip()
+    if not raw_text:
+        raw_text = lines_to_raw_text(track.get("lines") or [])
+    if not raw_text.strip():
+        raise HTTPException(status_code=400, detail="No hay letra para formatear.")
+
+    try:
+        formatted = format_lyrics_with_groq(
+            raw_text,
+            artist=item.get("artist") or "",
+            title=track.get("title") or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"formatted": formatted}
+
+
 @app.post("/api/items/{item_id}/tracks/{track_number}/transcribe", status_code=202)
 def api_transcribe_track(item_id: str, track_number: int, body: TranscribeTrackRequest | None = Body(default=None)) -> dict:
     try:
@@ -371,7 +425,14 @@ def api_transcribe_track(item_id: str, track_number: int, body: TranscribeTrackR
         )
         return {"id": item_id}
 
-    job = job_manager.submit("transcribe", f"Transcribir: {track['title']}", _task, item_id=item_id)
+    job = job_manager.submit(
+        "transcribe",
+        f"Transcribir: {track['title']}",
+        _task,
+        item_id=item_id,
+        artist=item.get("artist"),
+        album=item.get("title"),
+    )
     return {"jobId": job["id"], "job": job}
 
 
@@ -396,7 +457,9 @@ def api_import_url(body: ImportUrlRequest) -> dict:
             progress_cb=progress_cb,
         )
 
-    job = job_manager.submit("import_url", label, _task)
+    job = job_manager.submit(
+        "import_url", label, _task, artist=body.artist, album=body.title
+    )
     return {"jobId": job["id"], "job": job}
 
 
@@ -434,7 +497,14 @@ async def api_upload_audio(
                 )
                 return {"id": item["id"]}
 
-            job = job_manager.submit("transcribe", f"Transcribir: {item['title']}", _task, item_id=item["id"])
+            job = job_manager.submit(
+                "transcribe",
+                f"Transcribir: {item['title']}",
+                _task,
+                item_id=item["id"],
+                artist=item.get("artist"),
+                album=item.get("title"),
+            )
             return {"item": item, "jobId": job["id"], "job": job}
 
     return {"item": item}
@@ -446,6 +516,18 @@ def api_search(
     type: str = Query("all", pattern="^(all|album|song)$"),
 ) -> dict:
     return {"results": search_genius(q, kind=type, limit=12)}
+
+
+@app.get("/api/search/media")
+def api_search_media(
+    q: str = Query("", min_length=1),
+    source: str = Query("soundcloud", pattern="^(soundcloud|youtube)$"),
+    limit: int = Query(20, ge=1, le=30),
+) -> dict:
+    try:
+        return {"results": search_media(q, source=source, limit=limit)}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/api/items/album", status_code=202)
@@ -466,7 +548,9 @@ def api_add_album(body: AddAlbumRequest) -> dict:
             progress_cb=progress_cb,
         )
 
-    job = job_manager.submit("add_album", label, _task)
+    job = job_manager.submit(
+        "add_album", label, _task, artist=body.artist, album=body.title
+    )
     return {"jobId": job["id"], "job": job}
 
 
@@ -489,7 +573,9 @@ def api_add_song(body: AddSongRequest) -> dict:
             progress_cb=progress_cb,
         )
 
-    job = job_manager.submit("add_song", label, _task)
+    job = job_manager.submit(
+        "add_song", label, _task, artist=body.artist, album=body.title
+    )
     return {"jobId": job["id"], "job": job}
 
 
@@ -525,25 +611,69 @@ def api_sync_item(item_id: str, body: SyncItemRequest) -> dict:
             )
             return {"id": item_id}
     else:
-        label = f"Sync álbum: {item['title']}"
+        label = f"Sync canción: {item['title']}" if item.get("type") == "song" else f"Sync álbum: {item['title']}"
 
         def _task(progress_cb):
-            sync_item_all(
+            result = sync_item_all(
                 item_id=item_id,
                 only_unsynced=body.onlyUnsynced,
                 force_download=body.forceDownload,
                 force_transcribe=body.forceTranscribe,
                 progress_cb=progress_cb,
             )
+            errors = result.get("errors") or []
+            if errors:
+                detail = "; ".join(
+                    f"pista {e.get('track')} ({e.get('title')}): {e.get('error')}"
+                    for e in errors
+                )
+                return {"id": item_id, "job_status": "error", "job_detail": detail}
             return {"id": item_id}
 
-    job = job_manager.submit("sync", label, _task, item_id=item_id)
+    job = job_manager.submit(
+        "sync",
+        label,
+        _task,
+        item_id=item_id,
+        artist=item.get("artist"),
+        album=item.get("title"),
+    )
     return {"jobId": job["id"], "job": job}
 
 
 @app.get("/api/jobs")
 def api_list_jobs() -> dict:
     return {"jobs": job_manager.list_jobs()}
+
+
+@app.get("/api/runs")
+def api_list_runs(limit: int = Query(200, ge=1, le=1000)) -> dict:
+    runs = job_manager.list_runs(limit=limit)
+    cache: dict[str, dict | None] = {}
+    for run in runs:
+        if run.get("artist") and run.get("album"):
+            continue
+        item_id = run.get("itemId")
+        if not item_id:
+            continue
+        if item_id not in cache:
+            try:
+                cache[item_id] = get_item(item_id)
+            except Exception:  # noqa: BLE001
+                cache[item_id] = None
+        item = cache[item_id]
+        if not item:
+            continue
+        run["artist"] = run.get("artist") or item.get("artist")
+        run["album"] = run.get("album") or item.get("title")
+        run["itemTitle"] = item.get("title")
+    return {"runs": runs}
+
+
+@app.delete("/api/runs")
+def api_clear_runs() -> dict:
+    job_manager.clear_history()
+    return {"ok": True}
 
 
 @app.get("/api/jobs/{job_id}")

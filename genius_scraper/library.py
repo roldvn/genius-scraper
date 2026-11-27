@@ -21,7 +21,7 @@ from genius_scraper.parser import (
     parse_lyrics_to_lines,
     parse_song_page,
 )
-from genius_scraper.sync import sync_item_all, sync_item_track
+from genius_scraper.sync import build_line_word_timings, sync_item_all, sync_item_track
 from genius_scraper.utils import (
     build_genius_album_urls,
     build_genius_urls,
@@ -130,7 +130,7 @@ def lines_to_raw_text(lines: list[dict]) -> str:
 
 def _is_track_edited(track: dict) -> bool:
     genius_lines = track.get("geniusLines")
-    if not isinstance(genius_lines, list):
+    if not isinstance(genius_lines, list) or not track.get("geniusUrl"):
         return False
     return lines_to_raw_text(track.get("lines") or []) != lines_to_raw_text(genius_lines)
 
@@ -167,7 +167,7 @@ def serialize_item_detail(item: dict) -> dict:
                 **t,
                 "rawText": lines_to_raw_text(lines),
                 "lyricsEdited": _is_track_edited(t),
-                "hasGeniusSnapshot": isinstance(t.get("geniusLines"), list),
+                "hasGeniusSnapshot": isinstance(t.get("geniusLines"), list) and bool(t.get("geniusUrl")),
                 "audioSrc": f"/media/{item_id}/{audio_rel}" if audio_valid else None,
                 "synced": is_track_synced(t) and audio_valid,
             }
@@ -614,6 +614,8 @@ def preserve_timestamps_on_edit(old_lines: list[dict], new_lines: list[dict]) ->
                     dst["end"] = src["end"]
                 if isinstance(src.get("confidence"), (int, float)):
                     dst["confidence"] = src["confidence"]
+                if isinstance(src.get("words"), list):
+                    dst["words"] = src["words"]
         elif tag == "replace":
             old_span = [l for l in old_lines[i1:i2] if isinstance(l.get("start"), (int, float))]
             new_cnt = j2 - j1
@@ -625,6 +627,8 @@ def preserve_timestamps_on_edit(old_lines: list[dict], new_lines: list[dict]) ->
                     if isinstance(src.get("end"), (int, float)):
                         dst["end"] = src["end"]
                     dst["confidence"] = src.get("confidence", 1.0)
+                    if isinstance(src.get("words"), list):
+                        dst["words"] = src["words"]
             elif old_span and new_cnt > 0:
                 t_start = float(old_span[0]["start"])
                 t_end = float(old_span[-1].get("end") or old_span[-1]["start"] + 1.5)
@@ -690,6 +694,14 @@ def preserve_timestamps_on_edit(old_lines: list[dict], new_lines: list[dict]) ->
                 out[k]["start"] = round(prev_s + 0.12, 3)
                 if float(out[k].get("end") or 0) <= out[k]["start"]:
                     out[k]["end"] = round(out[k]["start"] + 0.3, 3)
+
+    for line in out:
+        if line.get("words"):
+            continue
+        if isinstance(line.get("start"), (int, float)) and isinstance(line.get("end"), (int, float)):
+            line["words"] = build_line_word_timings(
+                line.get("text", ""), float(line["start"]), float(line["end"])
+            )
 
     return out
 
@@ -926,8 +938,11 @@ def update_track_lyrics(item_id: str, track_number: int, raw_text: str) -> dict:
     if track is None:
         raise LookupError(f"Pista {track_number} no encontrada.")
 
+    if not track.get("geniusUrl"):
+        track.pop("geniusLines", None)
+
     old_lines = track.get("lines") or []
-    if "geniusLines" not in track and old_lines:
+    if "geniusLines" not in track and old_lines and track.get("geniusUrl"):
         track["geniusLines"] = _strip_timestamps(old_lines)
 
     parsed_new = parse_lyrics_to_lines(raw_text or "")
@@ -948,8 +963,8 @@ def get_track_genius_diff(item_id: str, track_number: int) -> dict:
 
     local_lines = track.get("lines") or []
     genius_lines = track.get("geniusLines")
-    has_snapshot = isinstance(genius_lines, list)
-    effective_genius = genius_lines if has_snapshot else _strip_timestamps(local_lines)
+    has_snapshot = isinstance(genius_lines, list) and bool(track.get("geniusUrl"))
+    effective_genius = genius_lines if has_snapshot else []
 
     return {
         "itemId": item_id,
@@ -959,7 +974,7 @@ def get_track_genius_diff(item_id: str, track_number: int) -> dict:
         "hasGeniusSnapshot": has_snapshot,
         "localText": lines_to_raw_text(local_lines),
         "geniusText": lines_to_raw_text(effective_genius),
-        "diff": compute_lyrics_diff(local_lines, effective_genius),
+        "diff": compute_lyrics_diff(local_lines, effective_genius) if has_snapshot else None,
     }
 
 
@@ -1009,7 +1024,7 @@ def revert_track_to_genius(item_id: str, track_number: int) -> dict:
         raise LookupError(f"Pista {track_number} no encontrada.")
 
     genius_lines = track.get("geniusLines")
-    if not isinstance(genius_lines, list) or not genius_lines:
+    if not track.get("geniusUrl") or not isinstance(genius_lines, list) or not genius_lines:
         raise ValueError("No hay copia guardada de Genius para restaurar. Consulta Genius primero.")
 
     old_lines = track.get("lines") or []
@@ -1091,8 +1106,31 @@ def delete_track_from_item(item_id: str, track_number: int) -> dict:
     return get_item(item_id)
 
 
+def _sanitize_words(raw_words: object) -> list[dict]:
+    """Normaliza timings de palabra recibidos desde el editor."""
+    if not isinstance(raw_words, list):
+        return []
+    cleaned: list[dict] = []
+    for word in raw_words:
+        if not isinstance(word, dict):
+            continue
+        text = str(word.get("text") or "").strip()
+        if not text:
+            continue
+        try:
+            start = float(word.get("start"))
+            end = float(word.get("end"))
+        except (TypeError, ValueError):
+            continue
+        start = max(0.0, start)
+        end = max(start + 0.03, end)
+        cleaned.append({"text": text, "start": round(start, 3), "end": round(end, 3)})
+    cleaned.sort(key=lambda item: item["start"])
+    return cleaned
+
+
 def save_track_timed_lines(item_id: str, track_number: int, lines: list[dict]) -> dict:
-    """Guarda versos con tiempos explícitos desde el Estudio de Transcripción."""
+    """Guarda versos con tiempos explícitos desde el editor de tiempos."""
     item = get_raw_item(item_id)
     if item is None:
         raise KeyError(f"Ítem no encontrado: {item_id}")
@@ -1101,9 +1139,26 @@ def save_track_timed_lines(item_id: str, track_number: int, lines: list[dict]) -
     if track is None:
         raise LookupError(f"Pista {track_number} no encontrada.")
 
+    if not track.get("geniusUrl"):
+        track.pop("geniusLines", None)
+
     old_lines = track.get("lines") or []
-    if "geniusLines" not in track and old_lines:
+    if "geniusLines" not in track and old_lines and track.get("geniusUrl"):
         track["geniusLines"] = _strip_timestamps(old_lines)
+
+    def _text_key(text: str) -> str:
+        return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+    old_words: dict[tuple, list] = {}
+    for line in old_lines:
+        if not isinstance(line.get("words"), list) or not isinstance(line.get("start"), (int, float)):
+            continue
+        key = (
+            _text_key(line.get("text", "")),
+            round(float(line["start"]), 3),
+            round(float(line.get("end") or 0), 3),
+        )
+        old_words[key] = line["words"]
 
     cleaned: list[dict] = []
     prev_sec: str | None = None
@@ -1131,6 +1186,15 @@ def save_track_timed_lines(item_id: str, track_number: int, lines: list[dict]) -
                 entry["end"] = round(start_f + 2.0, 3)
             conf = raw.get("confidence")
             entry["confidence"] = round(float(conf), 3) if isinstance(conf, (int, float)) else 1.0
+            tokens = text.split()
+            incoming_words = _sanitize_words(raw.get("words"))
+            key = (_text_key(text), entry["start"], entry["end"])
+            if incoming_words and len(incoming_words) == len(tokens):
+                entry["words"] = incoming_words
+            elif key in old_words and len(old_words[key]) == len(tokens):
+                entry["words"] = old_words[key]
+            else:
+                entry["words"] = build_line_word_timings(text, entry["start"], entry["end"])
         cleaned.append(entry)
 
     track["lines"] = cleaned
