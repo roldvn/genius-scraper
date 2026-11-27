@@ -900,7 +900,7 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
       const textAbove = coverRect.y + coverRect.height > 1320;
       const titleLines = wrapTextLines(ctx, context.track?.title || "", 860, 2);
       const titleHeight = titleLines.length * 62;
-      const blockHeight = titleHeight + 12 + 30 + 50 + 26;
+      const blockHeight = titleHeight + 12 + 30;
       const blockTop = textAbove
         ? coverRect.y - 56 - blockHeight
         : coverRect.y + coverRect.height + 56;
@@ -920,31 +920,6 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
       ctx.fillStyle = activeTheme.muted;
       const artistSub = [context.track?.artist, context.track?.album].filter(Boolean).join(" · ");
       ctx.fillText(truncateLine(ctx, artistSub, 860), STORY_WIDTH / 2, cursorY + 12);
-
-      const barW = 540;
-      const barX = (STORY_WIDTH - barW) / 2;
-      const barY = cursorY + 12 + 30 + 44;
-      roundedRectPath(ctx, barX, barY, barW, 6, 3);
-      ctx.fillStyle = activeTheme.border;
-      ctx.fill();
-
-      const totalDur = Number(context.track?.duration) || 0;
-      const startSec = Number(context.audio?.start) || 0;
-      const fragDur = Number(context.audio?.duration) || 15;
-      const startRatio = totalDur > 0 ? clamp(startSec / totalDur, 0, 0.85) : 0.22;
-      const fillRatio = totalDur > 0 ? clamp(fragDur / totalDur, 0.08, 1 - startRatio) : 0.24;
-      roundedRectPath(ctx, barX + barW * startRatio, barY, barW * fillRatio, 6, 3);
-      ctx.fillStyle = activeTheme.accent;
-      ctx.fill();
-
-      if (context.audio?.available) {
-        ctx.font = `500 20px ${DISPLAY_FONT}`;
-        ctx.fillStyle = activeTheme.subtle;
-        ctx.textAlign = "left";
-        ctx.fillText(formatClock(startSec), barX, barY + 20);
-        ctx.textAlign = "right";
-        ctx.fillText(formatClock(startSec + fragDur), barX + barW, barY + 20);
-      }
       ctx.restore();
     } else {
       const coverSize = 440;
@@ -1050,32 +1025,34 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
     }
     drawFooterMeta(ctx, context, activeTheme, 1755);
   } else if (layout === "card") {
-    const cardW = 904;
-    const cardX = (STORY_WIDTH - cardW) / 2;
+    const CARD_HEIGHT = 172;
+    const cardLayout = context?.layout?.card;
+    const cardW = clamp(Number(cardLayout?.width) || 904, 600, 1000);
+    const cardX = Number.isFinite(Number(cardLayout?.x))
+      ? Number(cardLayout.x)
+      : (STORY_WIDTH - cardW) / 2;
     const cardYMap = {
       top: 250,
       center: showLyrics ? 1050 : 874,
       bottom: 1475,
     };
-    const cardY = cardYMap[cardPosition] ?? cardYMap.bottom;
+    const cardY = Number.isFinite(Number(cardLayout?.y))
+      ? Number(cardLayout.y)
+      : (cardYMap[cardPosition] ?? cardYMap.bottom);
 
     if (showLyrics) {
       let lyricsY = 390;
       let lyricsH = 1100;
       let vAlign = "center";
       if (showCoverCard) {
-        if (cardPosition === "bottom") {
+        if (cardY > 960) {
           lyricsY = 360;
-          lyricsH = 1040;
+          lyricsH = Math.max(300, cardY - 40 - lyricsY);
           vAlign = "bottom";
-        } else if (cardPosition === "top") {
-          lyricsY = 480;
-          lyricsH = 1120;
-          vAlign = "center";
         } else {
-          lyricsY = 270;
-          lyricsH = 720;
-          vAlign = "bottom";
+          lyricsY = cardY + CARD_HEIGHT + 60;
+          lyricsH = Math.max(300, 1720 - lyricsY);
+          vAlign = "center";
         }
       }
       drawLyricsBlock(ctx, verses, {

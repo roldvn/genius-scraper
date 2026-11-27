@@ -701,3 +701,117 @@
   min-width: 56px;
   text-align: right;
 }
+
+/* --- Textos editables --- */
+.share-text-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.share-text-grid .field-group {
+  min-width: 0;
+}
+
+.share-text-full {
+  grid-column: 1 / -1;
+}
+
+/* --- Tarjeta: posición y tamaño --- */
+.share-card-move-row {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-top: 12px;
+}
+
+.share-card-pad {
+  display: grid;
+  grid-template-columns: repeat(3, 34px);
+  grid-template-rows: repeat(3, 34px);
+  gap: 4px;
+}
+
+.share-card-arrow {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 1rem;
+}
+
+.share-card-arrow:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+  background: var(--surface-hover);
+}
+
+.share-card-pad-center {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px dashed var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.share-card-pad-center::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--subtle);
+}
+
+.share-card-move-info {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.share-card-readout {
+  font-size: 0.74rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.share-card-step-hint {
+  font-size: 0.68rem;
+  color: var(--subtle);
+}
+
+/* --- Duración exacta --- */
+.share-duration-input {
+  width: 92px;
+}
+
+/* --- Compartir a pantalla completa --- */
+.modal-backdrop:has(.share-modal-card--fullscreen) {
+  padding: 0;
+  background: var(--bg);
+  backdrop-filter: none;
+}
+
+.share-modal-card--fullscreen {
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: 100dvh;
+  border-radius: 0;
+  border: 0;
+  box-shadow: none;
+}
+
+.share-modal-card--fullscreen .share-modal-header,
+.share-modal-card--fullscreen .share-modal-body,
+.share-modal-card--fullscreen .share-modal-footer {
+  width: 100%;
+  max-width: 1200px;
+  margin-left: auto;
+  margin-right: auto;
+}

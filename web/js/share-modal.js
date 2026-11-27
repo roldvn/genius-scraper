@@ -65,6 +65,16 @@ function coverRectFor(position, size) {
   };
 }
 
+const CARD_MIN_WIDTH = 600;
+const CARD_MAX_WIDTH = 1000;
+const CARD_HEIGHT = 172;
+
+function cardPresetRect(position, width, hasLyrics) {
+  const w = clamp(Number(width) || 904, CARD_MIN_WIDTH, CARD_MAX_WIDTH);
+  const yMap = { top: 250, center: hasLyrics ? 1050 : 874, bottom: 1475 };
+  return { x: (STORY_WIDTH - w) / 2, y: yMap[position] ?? yMap.bottom, width: w };
+}
+
 export function openShareModal(
   modalRoot,
   { item, track, initialLineIndex = -1, onPauseMainAudio }
@@ -99,6 +109,12 @@ export function openShareModal(
     cardPosition: "bottom", // "top" | "center" | "bottom"
     coverPosition: "middle-center",
     coverSize: COVER_DEFAULT_SIZE,
+    title: track?.title || item?.title || "",
+    artist: item?.artist || "",
+    year: item?.year || "",
+    cardWidth: 904,
+    cardX: (STORY_WIDTH - 904) / 2,
+    cardY: 1475,
     startLineIndex: safeStartLine,
     lineCount: initialLineCount,
     audioDurationMode:
@@ -120,6 +136,7 @@ export function openShareModal(
   let renderSeq = 0;
   let cachedExport = null; // { key, blob, filename }
   let audioRafId = null;
+  let textRenderTimer = null;
 
   const previewAudio = document.createElement("audio");
   previewAudio.preload = "metadata";
@@ -132,7 +149,7 @@ export function openShareModal(
   backdrop.className = "modal-backdrop";
 
   const card = document.createElement("div");
-  card.className = "modal-card share-modal-card";
+  card.className = "modal-card share-modal-card share-modal-card--fullscreen";
   card.setAttribute("role", "dialog");
   card.setAttribute("aria-modal", "true");
   card.setAttribute("aria-label", `Compartir ${track?.title || item?.title || ""}`);
@@ -363,6 +380,51 @@ export function openShareModal(
   coverSec.appendChild(coverGrid);
   coverSec.appendChild(coverSizeRow);
 
+  // 2c. Textos editables de la historia
+  const textsSec = document.createElement("section");
+  textsSec.className = "share-section";
+  const textsTitle = document.createElement("div");
+  textsTitle.className = "share-section-title";
+  textsTitle.textContent = "Textos";
+  const textsHint = document.createElement("p");
+  textsHint.className = "share-hint";
+  textsHint.textContent = "Edita el título, artistas y año que aparecen en la historia.";
+  const textsGrid = document.createElement("div");
+  textsGrid.className = "share-text-grid";
+
+  function makeTextField(labelText, initial, onInput, fullWidth = false) {
+    const group = document.createElement("div");
+    group.className = "field-group" + (fullWidth ? " share-text-full" : "");
+    const label = document.createElement("label");
+    label.className = "field-label";
+    label.textContent = labelText;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "field-input";
+    input.value = initial || "";
+    input.addEventListener("input", () => onInput(input.value));
+    group.appendChild(label);
+    group.appendChild(input);
+    return group;
+  }
+
+  textsGrid.appendChild(makeTextField("Título", state.title, (v) => {
+    state.title = v;
+    scheduleTextRender();
+  }, true));
+  textsGrid.appendChild(makeTextField("Artistas", state.artist, (v) => {
+    state.artist = v;
+    scheduleTextRender();
+  }, true));
+  textsGrid.appendChild(makeTextField("Año", state.year, (v) => {
+    state.year = v;
+    scheduleTextRender();
+  }));
+
+  textsSec.appendChild(textsTitle);
+  textsSec.appendChild(textsHint);
+  textsSec.appendChild(textsGrid);
+
   // 3. Fondo
   const bgSec = document.createElement("section");
   bgSec.className = "share-section";
@@ -543,11 +605,26 @@ export function openShareModal(
   coverToggleRow.appendChild(coverCheckbox);
   coverToggleRow.appendChild(coverToggleText);
 
+  toggleGrid.appendChild(lyricsToggleRow);
+  toggleGrid.appendChild(coverToggleRow);
+  elementsSec.appendChild(elementsTitle);
+  elementsSec.appendChild(toggleGrid);
+
+  // 4b. Tarjeta: posición y tamaño finos
+  const cardEditSec = document.createElement("section");
+  cardEditSec.className = "share-section";
+  const cardEditTitle = document.createElement("div");
+  cardEditTitle.className = "share-section-title";
+  cardEditTitle.textContent = "Tarjeta";
+  const cardEditHint = document.createElement("p");
+  cardEditHint.className = "share-hint";
+  cardEditHint.textContent = "Ajusta el tamaño y la posición del recuadro de canción. Las flechas mueven 1 px.";
+
   const cardPosRow = document.createElement("div");
   cardPosRow.className = "share-inline-row";
   const cardPosLabel = document.createElement("span");
   cardPosLabel.className = "share-inline-label";
-  cardPosLabel.textContent = "Posición de la tarjeta";
+  cardPosLabel.textContent = "Posición";
   const cardPosPills = document.createElement("div");
   cardPosPills.className = "share-pills";
   const cardPosBtns = {};
@@ -562,6 +639,9 @@ export function openShareModal(
     btn.textContent = pos.label;
     btn.addEventListener("click", () => {
       state.cardPosition = pos.id;
+      const rect = cardPresetRect(pos.id, state.cardWidth, state.showLyrics);
+      state.cardX = rect.x;
+      state.cardY = rect.y;
       invalidateAndRender();
     });
     cardPosBtns[pos.id] = btn;
@@ -570,11 +650,97 @@ export function openShareModal(
   cardPosRow.appendChild(cardPosLabel);
   cardPosRow.appendChild(cardPosPills);
 
-  toggleGrid.appendChild(lyricsToggleRow);
-  toggleGrid.appendChild(coverToggleRow);
-  toggleGrid.appendChild(cardPosRow);
-  elementsSec.appendChild(elementsTitle);
-  elementsSec.appendChild(toggleGrid);
+  const cardSizeRow = document.createElement("div");
+  cardSizeRow.className = "share-cover-size";
+  const cardSizeLabel = document.createElement("span");
+  cardSizeLabel.className = "share-cover-size-label";
+  cardSizeLabel.textContent = "Tamaño";
+  const cardSizeRange = document.createElement("input");
+  cardSizeRange.type = "range";
+  cardSizeRange.min = String(CARD_MIN_WIDTH);
+  cardSizeRange.max = String(CARD_MAX_WIDTH);
+  cardSizeRange.step = "10";
+  cardSizeRange.value = String(state.cardWidth);
+  const cardSizeValue = document.createElement("span");
+  cardSizeValue.className = "share-cover-size-value";
+  cardSizeValue.textContent = `${state.cardWidth} px`;
+  cardSizeRange.addEventListener("input", () => {
+    state.cardWidth = Number(cardSizeRange.value);
+    if (["top", "center", "bottom"].includes(state.cardPosition)) {
+      const rect = cardPresetRect(state.cardPosition, state.cardWidth, state.showLyrics);
+      state.cardX = rect.x;
+      state.cardY = rect.y;
+    } else {
+      state.cardX = clamp(state.cardX, 0, STORY_WIDTH - state.cardWidth);
+      state.cardY = clamp(state.cardY, 0, STORY_HEIGHT - CARD_HEIGHT);
+    }
+    invalidateAndRender();
+  });
+  cardSizeRow.appendChild(cardSizeLabel);
+  cardSizeRow.appendChild(cardSizeRange);
+  cardSizeRow.appendChild(cardSizeValue);
+
+  const cardMoveRow = document.createElement("div");
+  cardMoveRow.className = "share-card-move-row";
+  const cardPad = document.createElement("div");
+  cardPad.className = "share-card-pad";
+  const moveCard = (dx, dy) => {
+    state.cardPosition = "custom";
+    state.cardX = Math.round(clamp(state.cardX + dx, 0, STORY_WIDTH - state.cardWidth));
+    state.cardY = Math.round(clamp(state.cardY + dy, 0, STORY_HEIGHT - CARD_HEIGHT));
+    invalidateAndRender();
+  };
+  [
+    { label: "↑", col: 2, row: 1, dx: 0, dy: -1 },
+    { label: "←", col: 1, row: 2, dx: -1, dy: 0 },
+    { label: "→", col: 3, row: 2, dx: 1, dy: 0 },
+    { label: "↓", col: 2, row: 3, dx: 0, dy: 1 },
+  ].forEach((def) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "share-card-arrow";
+    btn.textContent = def.label;
+    btn.style.gridColumn = String(def.col);
+    btn.style.gridRow = String(def.row);
+    btn.title = "Mover 1 px";
+    btn.addEventListener("click", () => moveCard(def.dx, def.dy));
+    cardPad.appendChild(btn);
+  });
+  const cardPadCenter = document.createElement("span");
+  cardPadCenter.className = "share-card-pad-center";
+  cardPadCenter.style.gridColumn = "2";
+  cardPadCenter.style.gridRow = "2";
+  cardPad.appendChild(cardPadCenter);
+
+  const cardMoveInfo = document.createElement("div");
+  cardMoveInfo.className = "share-card-move-info";
+  const cardReadout = document.createElement("div");
+  cardReadout.className = "share-card-readout";
+  const cardCenterBtn = document.createElement("button");
+  cardCenterBtn.type = "button";
+  cardCenterBtn.className = "secondary-btn share-mini-btn";
+  cardCenterBtn.textContent = "Centrar";
+  cardCenterBtn.addEventListener("click", () => {
+    state.cardPosition = "center";
+    const rect = cardPresetRect("center", state.cardWidth, state.showLyrics);
+    state.cardX = rect.x;
+    state.cardY = rect.y;
+    invalidateAndRender();
+  });
+  const cardStepHint = document.createElement("div");
+  cardStepHint.className = "share-card-step-hint";
+  cardStepHint.textContent = "1 px por toque";
+  cardMoveInfo.appendChild(cardReadout);
+  cardMoveInfo.appendChild(cardCenterBtn);
+  cardMoveInfo.appendChild(cardStepHint);
+  cardMoveRow.appendChild(cardPad);
+  cardMoveRow.appendChild(cardMoveInfo);
+
+  cardEditSec.appendChild(cardEditTitle);
+  cardEditSec.appendChild(cardEditHint);
+  cardEditSec.appendChild(cardPosRow);
+  cardEditSec.appendChild(cardSizeRow);
+  cardEditSec.appendChild(cardMoveRow);
 
   // 5. Selector de versos
   const versesSec = document.createElement("section");
@@ -678,6 +844,32 @@ export function openShareModal(
   durRow.appendChild(durLabel);
   durRow.appendChild(durPills);
 
+  const durCustomRow = document.createElement("div");
+  durCustomRow.className = "share-inline-row";
+  const durCustomLabel = document.createElement("span");
+  durCustomLabel.className = "share-inline-label";
+  durCustomLabel.textContent = "Duración exacta (s)";
+  const durCustomInput = document.createElement("input");
+  durCustomInput.type = "number";
+  durCustomInput.min = "1";
+  durCustomInput.max = String(MAX_STORY_DURATION);
+  durCustomInput.step = "1";
+  durCustomInput.className = "field-input share-duration-input";
+  durCustomInput.value = String(clamp(Number(state.audioDurationMode) || 15, 1, MAX_STORY_DURATION));
+  durCustomInput.addEventListener("input", () => {
+    const value = Number(durCustomInput.value);
+    if (!Number.isFinite(value) || value <= 0) return;
+    state.audioDurationMode = clamp(Math.round(value), 1, MAX_STORY_DURATION);
+    stopPreviewAudio();
+    invalidateAndRender();
+  });
+  durCustomRow.appendChild(durCustomLabel);
+  durCustomRow.appendChild(durCustomInput);
+
+  const durCustomHint = document.createElement("p");
+  durCustomHint.className = "share-hint";
+  durCustomHint.textContent = "Si la canción acaba antes, el clip termina justo en el final.";
+
   const startRangeGroup = document.createElement("div");
   startRangeGroup.className = "share-range-group";
   const startRangeHead = document.createElement("div");
@@ -706,13 +898,17 @@ export function openShareModal(
 
   audioSec.appendChild(audioTitle);
   audioSec.appendChild(durRow);
+  audioSec.appendChild(durCustomRow);
+  audioSec.appendChild(durCustomHint);
   audioSec.appendChild(startRangeGroup);
 
   controlsCol.appendChild(formatSec);
   controlsCol.appendChild(layoutSec);
   controlsCol.appendChild(coverSec);
+  controlsCol.appendChild(textsSec);
   controlsCol.appendChild(bgSec);
   controlsCol.appendChild(elementsSec);
+  controlsCol.appendChild(cardEditSec);
   controlsCol.appendChild(versesSec);
   controlsCol.appendChild(audioSec);
 
@@ -813,6 +1009,17 @@ export function openShareModal(
   function buildRenderContext() {
     const selected = getSelectedLines();
     const audioWin = getEffectiveAudioWindow();
+    const fallbackTrack = {
+      artist: item?.artist || "",
+      title: track?.title || item?.title || "",
+      album: item?.type === "album" ? item.title : "",
+      year: item?.year || "",
+      coverUrl: item?.coverSrc || track?.coverUrl || null,
+      coverDataUrl: null,
+      audioSrc: track?.audioSrc || null,
+      duration: state.trackDuration || null,
+    };
+    const baseTrack = baseContext?.track || fallbackTrack;
     return {
       ...(baseContext || {
         version: 1,
@@ -822,18 +1029,14 @@ export function openShareModal(
           itemId: item?.id || null,
           trackNumber: track?.number ?? null,
         },
-        track: {
-          artist: item?.artist || "",
-          title: track?.title || item?.title || "",
-          album: item?.type === "album" ? item.title : "",
-          year: item?.year || "",
-          coverUrl: item?.coverSrc || track?.coverUrl || null,
-          coverDataUrl: null,
-          audioSrc: track?.audioSrc || null,
-          duration: state.trackDuration || null,
-        },
         palette,
       }),
+      track: {
+        ...baseTrack,
+        title: state.title,
+        artist: state.artist,
+        year: state.year,
+      },
       meta: {
         itemId: item?.id || null,
         trackNumber: track?.number ?? null,
@@ -861,6 +1064,10 @@ export function openShareModal(
           state.layout === "cover" && !state.showLyrics
             ? coverRectFor(state.coverPosition, state.coverSize)
             : null,
+        card:
+          state.layout === "card" && state.showCoverCard
+            ? { x: state.cardX, y: state.cardY, width: state.cardWidth }
+            : null,
       },
     };
   }
@@ -879,6 +1086,11 @@ export function openShareModal(
         state.layout === "cover" && !state.showLyrics
           ? coverRectFor(state.coverPosition, state.coverSize)
           : null,
+      cardLayout:
+        state.layout === "card" && state.showCoverCard
+          ? { x: state.cardX, y: state.cardY, width: state.cardWidth }
+          : null,
+      texts: { title: state.title, artist: state.artist, year: state.year },
     };
   }
 
@@ -1075,6 +1287,7 @@ export function openShareModal(
 
   // --- UI sync & canvas rendering ---
   function syncUI() {
+    sub.textContent = `${state.artist || ""} — ${state.title || ""}`.trim();
     fmtImgBtn.classList.toggle("is-active", state.format === "image");
     fmtVidBtn.classList.toggle("is-active", state.format === "video");
 
@@ -1117,10 +1330,13 @@ export function openShareModal(
     lyricsCheckbox.checked = state.showLyrics;
     coverToggleRow.hidden = state.layout === "cover";
     coverCheckbox.checked = state.showCoverCard;
-    cardPosRow.hidden = !(state.layout === "card" && state.showCoverCard);
+    cardEditSec.hidden = !(state.layout === "card" && state.showCoverCard);
     Object.entries(cardPosBtns).forEach(([id, btn]) => {
       btn.classList.toggle("is-active", state.cardPosition === id);
     });
+    cardSizeRange.value = String(state.cardWidth);
+    cardSizeValue.textContent = `${Math.round(state.cardWidth)} px`;
+    cardReadout.textContent = `X ${Math.round(state.cardX)} · Y ${Math.round(state.cardY)} · ${Math.round(state.cardWidth)} px`;
 
     versesSec.hidden = !hasLyrics || (!state.showLyrics && !(state.format === "video" && hasAnySynced));
     Object.entries(countBtns).forEach(([n, btn]) => {
@@ -1145,6 +1361,15 @@ export function openShareModal(
     Object.entries(durBtns).forEach(([id, btn]) => {
       btn.classList.toggle("is-active", String(state.audioDurationMode) === id);
     });
+    const customDurValue =
+      state.audioDurationMode === "auto"
+        ? (autoDur > 0 ? autoDur : 15)
+        : Number(state.audioDurationMode) || 15;
+    if (document.activeElement !== durCustomInput) {
+      durCustomInput.value = String(
+        clamp(Math.round(customDurValue), 1, MAX_STORY_DURATION)
+      );
+    }
 
     const maxTrack = state.trackDuration > 0 ? Math.max(1, state.trackDuration - 1) : 180;
     startSlider.max = String(Math.floor(maxTrack * 2) / 2);
@@ -1198,6 +1423,14 @@ export function openShareModal(
     state.statusKind = "";
     syncUI();
     scheduleCanvasRender();
+  }
+
+  function scheduleTextRender() {
+    if (textRenderTimer) clearTimeout(textRenderTimer);
+    textRenderTimer = setTimeout(() => {
+      textRenderTimer = null;
+      invalidateAndRender();
+    }, 180);
   }
 
   // --- Export & Share ---
@@ -1263,8 +1496,8 @@ export function openShareModal(
     try {
       const { blob, filename } = await produceExport();
       const res = await shareBlob(blob, filename, {
-        title: track?.title || item?.title || "Historia",
-        text: `${item?.artist || ""} — ${track?.title || item?.title || ""}`.trim(),
+        title: state.title || track?.title || item?.title || "Historia",
+        text: `${state.artist || ""} — ${state.title || ""}`.trim(),
       });
       if (res === "shared") {
         state.statusKind = "done";
