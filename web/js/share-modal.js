@@ -115,6 +115,7 @@ export function openShareModal(
     cardWidth: 904,
     cardX: (STORY_WIDTH - 904) / 2,
     cardY: 1475,
+    cardStep: 1,
     startLineIndex: safeStartLine,
     lineCount: initialLineCount,
     audioDurationMode:
@@ -686,8 +687,9 @@ export function openShareModal(
   cardPad.className = "share-card-pad";
   const moveCard = (dx, dy) => {
     state.cardPosition = "custom";
-    state.cardX = Math.round(clamp(state.cardX + dx, 0, STORY_WIDTH - state.cardWidth));
-    state.cardY = Math.round(clamp(state.cardY + dy, 0, STORY_HEIGHT - CARD_HEIGHT));
+    const step = state.cardStep || 1;
+    state.cardX = Math.round(clamp(state.cardX + dx * step, 0, STORY_WIDTH - state.cardWidth));
+    state.cardY = Math.round(clamp(state.cardY + dy * step, 0, STORY_HEIGHT - CARD_HEIGHT));
     invalidateAndRender();
   };
   [
@@ -736,10 +738,34 @@ export function openShareModal(
   cardMoveRow.appendChild(cardPad);
   cardMoveRow.appendChild(cardMoveInfo);
 
+  const cardStepRow = document.createElement("div");
+  cardStepRow.className = "share-inline-row";
+  const cardStepLabel = document.createElement("span");
+  cardStepLabel.className = "share-inline-label";
+  cardStepLabel.textContent = "Paso";
+  const cardStepPills = document.createElement("div");
+  cardStepPills.className = "share-pills";
+  const cardStepBtns = {};
+  [1, 10, 50, 100].forEach((step) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "share-pill-btn";
+    btn.textContent = `${step} px`;
+    btn.addEventListener("click", () => {
+      state.cardStep = step;
+      syncUI();
+    });
+    cardStepBtns[step] = btn;
+    cardStepPills.appendChild(btn);
+  });
+  cardStepRow.appendChild(cardStepLabel);
+  cardStepRow.appendChild(cardStepPills);
+
   cardEditSec.appendChild(cardEditTitle);
   cardEditSec.appendChild(cardEditHint);
   cardEditSec.appendChild(cardPosRow);
   cardEditSec.appendChild(cardSizeRow);
+  cardEditSec.appendChild(cardStepRow);
   cardEditSec.appendChild(cardMoveRow);
 
   // 5. Selector de versos
@@ -1337,6 +1363,10 @@ export function openShareModal(
     cardSizeRange.value = String(state.cardWidth);
     cardSizeValue.textContent = `${Math.round(state.cardWidth)} px`;
     cardReadout.textContent = `X ${Math.round(state.cardX)} · Y ${Math.round(state.cardY)} · ${Math.round(state.cardWidth)} px`;
+    Object.entries(cardStepBtns).forEach(([step, btn]) => {
+      btn.classList.toggle("is-active", Number(step) === state.cardStep);
+    });
+    cardStepHint.textContent = `Mueve ${state.cardStep} px por toque`;
 
     versesSec.hidden = !hasLyrics || (!state.showLyrics && !(state.format === "video" && hasAnySynced));
     Object.entries(countBtns).forEach(([n, btn]) => {
