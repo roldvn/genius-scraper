@@ -4,7 +4,7 @@ import {
   createCoverElement,
   navigateToEditor,
   navigateToLibrary,
-  navigateToTranscribe,
+  navigateToTiming,
 } from "./state.js";
 
 const VOLUME_STORAGE_KEY = "fonoteca_volume";
@@ -33,6 +33,29 @@ function loadSavedVolume() {
   return 1.0;
 }
 
+function renderLineWithWords(el, lineItem) {
+  const words = Array.isArray(lineItem.words) ? lineItem.words : [];
+  if (!words.length) {
+    el.textContent = lineItem.text;
+    el._wordSpans = null;
+    return;
+  }
+  const spans = [];
+  words.forEach((word, index) => {
+    const span = document.createElement("span");
+    span.className = "lyric-word";
+    span.textContent = word.text;
+    span.dataset.start = String(word.start);
+    span.dataset.end = String(word.end);
+    el.appendChild(span);
+    spans.push(span);
+    if (index < words.length - 1) {
+      el.appendChild(document.createTextNode(" "));
+    }
+  });
+  el._wordSpans = spans;
+}
+
 export function mountPlayer(container, initialItem, initialTrackNum, callbacks) {
   let item = initialItem;
   let tracks = item.tracks || [];
@@ -59,6 +82,8 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
   let teleprompterRefs = null;
   let rafId = null;
   let isDraggingSeek = false;
+  let wordLineEls = [];
+  let activeWordEl = null;
 
   // --- Build DOM skeleton ---
   const canvas = document.createElement("div");
@@ -607,6 +632,8 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     stage.classList.toggle("is-full-mode", state.fullMode);
     stageInner.innerHTML = "";
     teleprompterRefs = null;
+    wordLineEls = [];
+    activeWordEl = null;
 
     if (lines.length === 0) {
       const ready = document.createElement("div");
@@ -636,10 +663,10 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
       studioBtn.type = "button";
       studioBtn.className = "ready-sync-cta";
       studioBtn.appendChild(icon("mic", 14));
-      studioBtn.appendChild(document.createTextNode("Abrir Estudio de transcripción"));
+      studioBtn.appendChild(document.createTextNode("Ajustar tiempos y letra"));
       studioBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        navigateToTranscribe(item.id, track.number);
+        navigateToTiming(item.id, track.number);
       });
       content.appendChild(studioBtn);
 
@@ -670,7 +697,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
       let activeSection = null;
       let sectionEl = null;
 
-      lines.forEach((lineItem) => {
+      lines.forEach((lineItem, i) => {
         if (!sectionEl || lineItem.sectionStart || lineItem.section !== activeSection) {
           activeSection = lineItem.section;
           sectionEl = document.createElement("div");
@@ -685,7 +712,8 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
         }
         const p = document.createElement("p");
         p.className = "full-line";
-        p.textContent = lineItem.text;
+        renderLineWithWords(p, lineItem);
+        wordLineEls[i] = p;
         sectionEl.appendChild(p);
       });
 
@@ -768,7 +796,8 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
 
       const p = document.createElement("p");
       p.className = "lyric-text";
-      p.textContent = lineItem.text;
+      renderLineWithWords(p, lineItem);
+      wordLineEls[i] = p;
       row.appendChild(p);
 
       row.addEventListener("click", (e) => {
@@ -815,13 +844,18 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     teleprompterRefs.endCue.hidden = !(total > 0 && state.lineIndex === total - 1);
 
     let currentEl = null;
+    const LOOKAHEAD = 1;
     teleprompterRefs.rowEls.forEach((row, i) => {
-      if (i > state.lineIndex) {
+      if (i > state.lineIndex + LOOKAHEAD) {
         row.hidden = true;
         row.className = "lyric-row";
         return;
       }
       row.hidden = false;
+      if (i > state.lineIndex) {
+        row.className = "lyric-row is-next";
+        return;
+      }
       row.className = "lyric-row";
       if (i === state.lineIndex) {
         row.classList.add("is-current");
@@ -884,6 +918,41 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
     return idx;
   }
 
+  function updateWordHighlight(t) {
+    const el = wordLineEls[state.lineIndex];
+    if (!el) {
+      if (activeWordEl) {
+        activeWordEl.classList.remove("is-active-word");
+        activeWordEl = null;
+      }
+      return;
+    }
+    const spans = el._wordSpans;
+    if (!spans || !spans.length) return;
+
+    let current = null;
+    for (const span of spans) {
+      const start = Number.parseFloat(span.dataset.start);
+      const end = Number.parseFloat(span.dataset.end);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+      if (t >= end) {
+        span.classList.add("is-sung");
+        span.classList.remove("is-active-word");
+      } else if (t >= start) {
+        span.classList.add("is-sung");
+        current = span;
+      } else {
+        span.classList.remove("is-sung");
+        span.classList.remove("is-active-word");
+      }
+    }
+    if (current !== activeWordEl) {
+      if (activeWordEl) activeWordEl.classList.remove("is-active-word");
+      if (current) current.classList.add("is-active-word");
+      activeWordEl = current;
+    }
+  }
+
   function syncTeleprompterToAudio() {
     if (!isAutoActive()) return;
     const t = audio.currentTime + state.syncOffset;
@@ -903,6 +972,7 @@ export function mountPlayer(container, initialItem, initialTrackNum, callbacks) 
       renderTrackStrip();
     }
     renderDock();
+    updateWordHighlight(t);
   }
 
   function startSyncLoop() {

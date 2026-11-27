@@ -1,5 +1,7 @@
-import { fetchSettings, testWhisperBackend, updateSettings } from "./api.js";
+import { clearRuns, fetchRuns, fetchSettings, testWhisperBackend, updateSettings } from "./api.js";
+import { confirmDialog } from "./dialog.js";
 import { icon } from "./icons.js";
+import { navigateToItem } from "./state.js";
 
 function makeField(labelText, inputEl, rightNode = null) {
   const group = document.createElement("div");
@@ -44,6 +46,24 @@ export function mountSettings(container, { onBack, onSaved }) {
   let clearOpenaiKey = false;
   let clearSpotifySecret = false;
   let saveBannerTimer = null;
+  let runsTimer = null;
+  let runsRefresh = null;
+  const runsFilters = { status: "all", artist: "", album: "" };
+
+  function stopRunsPolling() {
+    if (runsTimer) {
+      clearInterval(runsTimer);
+      runsTimer = null;
+    }
+  }
+
+  function startRunsPolling() {
+    if (runsRefresh) runsRefresh();
+    if (runsTimer) return;
+    runsTimer = setInterval(() => {
+      if (runsRefresh) runsRefresh();
+    }, 3000);
+  }
 
   const shell = document.createElement("div");
   shell.className = "settings-shell";
@@ -113,6 +133,7 @@ export function mountSettings(container, { onBack, onSaved }) {
   container.appendChild(shell);
 
   function renderForm(data) {
+    stopRunsPolling();
     const st = data.status || {};
     let provider = data.whisper.provider || "groq";
 
@@ -120,6 +141,7 @@ export function mountSettings(container, { onBack, onSaved }) {
       ["whisper", "Whisper", "sparkles"],
       ["media", "Portadas y audio", "disc"],
       ["player", "Reproductor", "sliders"],
+      ["runs", "Registros", "activity"],
     ];
     const navBtns = {};
     nav.innerHTML = "";
@@ -528,6 +550,300 @@ export function mountSettings(container, { onBack, onSaved }) {
     playerCard.appendChild(autoAdvLabel);
     playerCard.appendChild(fullDefLabel);
 
+    // --- Section 4: Registros de ejecución ---
+    const runsCard = document.createElement("section");
+    runsCard.className = "settings-card";
+
+    const runsHeader = document.createElement("div");
+    runsHeader.className = "settings-card-header";
+    const runsTitle = document.createElement("h2");
+    runsTitle.className = "settings-card-title";
+    runsTitle.textContent = "Registros de ejecución";
+    const runsDesc = document.createElement("p");
+    runsDesc.className = "settings-card-desc";
+    runsDesc.textContent =
+      "Historial de sincronizaciones, importaciones y transcripciones. Filtra por estado, artista o álbum; los trabajos en curso se actualizan solos.";
+    runsHeader.appendChild(runsTitle);
+    runsHeader.appendChild(runsDesc);
+
+    const runsSummary = document.createElement("div");
+    runsSummary.className = "runs-summary";
+
+    const runsToolbar = document.createElement("div");
+    runsToolbar.className = "runs-toolbar";
+
+    const runsStatusWrap = document.createElement("div");
+    runsStatusWrap.className = "filter-pills";
+    const runsStatusEls = {};
+    [
+      ["all", "Todo"],
+      ["running", "En curso"],
+      ["ok", "Correctos"],
+      ["error", "Errores"],
+    ].forEach(([key, label]) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "filter-pill";
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        runsFilters.status = key;
+        updateRunsStatusPills();
+        renderRunsList();
+      });
+      runsStatusEls[key] = btn;
+      runsStatusWrap.appendChild(btn);
+    });
+
+    const runsArtistInput = document.createElement("input");
+    runsArtistInput.type = "search";
+    runsArtistInput.className = "field-input";
+    runsArtistInput.placeholder = "Filtrar por artista";
+    runsArtistInput.value = runsFilters.artist;
+    runsArtistInput.setAttribute("list", "runs-artist-options");
+    const runsArtistList = document.createElement("datalist");
+    runsArtistList.id = "runs-artist-options";
+
+    const runsAlbumInput = document.createElement("input");
+    runsAlbumInput.type = "search";
+    runsAlbumInput.className = "field-input";
+    runsAlbumInput.placeholder = "Filtrar por álbum";
+    runsAlbumInput.value = runsFilters.album;
+    runsAlbumInput.setAttribute("list", "runs-album-options");
+    const runsAlbumList = document.createElement("datalist");
+    runsAlbumList.id = "runs-album-options";
+
+    runsArtistInput.addEventListener("input", () => {
+      runsFilters.artist = runsArtistInput.value;
+      renderRunsList();
+    });
+    runsAlbumInput.addEventListener("input", () => {
+      runsFilters.album = runsAlbumInput.value;
+      renderRunsList();
+    });
+
+    const runsClearBtn = document.createElement("button");
+    runsClearBtn.type = "button";
+    runsClearBtn.className = "secondary-btn";
+    runsClearBtn.appendChild(icon("trash", 14));
+    runsClearBtn.appendChild(document.createTextNode("Limpiar historial"));
+    runsClearBtn.addEventListener("click", async () => {
+      const confirmed = await confirmDialog({
+        title: "Limpiar historial",
+        message: "¿Borrar todo el historial de ejecuciones?",
+        confirmLabel: "Borrar historial",
+      });
+      if (!confirmed) return;
+      runsClearBtn.disabled = true;
+      try {
+        await clearRuns();
+        await loadRuns();
+      } catch (err) {
+        runsClearBtn.title = err.message;
+      } finally {
+        runsClearBtn.disabled = false;
+      }
+    });
+
+    runsToolbar.appendChild(runsStatusWrap);
+    runsToolbar.appendChild(runsArtistInput);
+    runsToolbar.appendChild(runsAlbumInput);
+    runsToolbar.appendChild(runsClearBtn);
+    runsToolbar.appendChild(runsArtistList);
+    runsToolbar.appendChild(runsAlbumList);
+
+    const runsList = document.createElement("div");
+    runsList.className = "runs-list";
+
+    runsCard.appendChild(runsHeader);
+    runsCard.appendChild(runsSummary);
+    runsCard.appendChild(runsToolbar);
+    runsCard.appendChild(runsList);
+
+    let runsData = [];
+
+    function updateRunsStatusPills() {
+      Object.entries(runsStatusEls).forEach(([key, el]) => {
+        el.classList.toggle("is-active", runsFilters.status === key);
+      });
+    }
+
+    function runStatusKey(status) {
+      if (status === "done") return "ok";
+      if (status === "error") return "error";
+      return "running";
+    }
+
+    function kindLabel(kind) {
+      return (
+        {
+          add_album: "Importar álbum",
+          add_song: "Importar canción",
+          import_url: "Importar URL",
+          sync: "Sincronización",
+          transcribe: "Transcripción",
+        }[kind] || "Trabajo"
+      );
+    }
+
+    function formatWhen(iso) {
+      if (!iso) return "";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return "";
+      return d.toLocaleString("es-ES", {
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    }
+
+    function formatRunsDuration(run) {
+      const sec = run.durationSec;
+      if (typeof sec === "number" && isFinite(sec)) {
+        if (sec < 60) return `${sec.toFixed(0)} s`;
+        const m = Math.floor(sec / 60);
+        const s = Math.round(sec % 60);
+        return `${m} min ${s} s`;
+      }
+      return "";
+    }
+
+    function renderRunsSummary() {
+      const counts = { running: 0, ok: 0, error: 0 };
+      runsData.forEach((run) => {
+        counts[runStatusKey(run.status)] += 1;
+      });
+      runsSummary.innerHTML = "";
+      [
+        ["running", "En curso", counts.running],
+        ["ok", "Correctos", counts.ok],
+        ["error", "Errores", counts.error],
+      ].forEach(([key, label, value]) => {
+        const pill = document.createElement("span");
+        pill.className = `runs-summary-pill is-${key}`;
+        pill.textContent = `${label}: ${value}`;
+        runsSummary.appendChild(pill);
+      });
+
+      const artists = [...new Set(runsData.map((r) => r.artist).filter(Boolean))].sort();
+      const albums = [
+        ...new Set(runsData.map((r) => r.album || r.itemTitle).filter(Boolean)),
+      ].sort();
+      const fillDatalist = (list, values) => {
+        list.innerHTML = "";
+        values.forEach((v) => {
+          const opt = document.createElement("option");
+          opt.value = v;
+          list.appendChild(opt);
+        });
+      };
+      fillDatalist(runsArtistList, artists);
+      fillDatalist(runsAlbumList, albums);
+    }
+
+    function renderRunsList() {
+      renderRunsSummary();
+      const artistQ = runsFilters.artist.trim().toLowerCase();
+      const albumQ = runsFilters.album.trim().toLowerCase();
+      const filtered = runsData.filter((run) => {
+        const key = runStatusKey(run.status);
+        if (runsFilters.status !== "all" && key !== runsFilters.status) return false;
+        if (artistQ && !(run.artist || "").toLowerCase().includes(artistQ)) return false;
+        if (albumQ) {
+          const album = (run.album || run.itemTitle || "").toLowerCase();
+          if (!album.includes(albumQ)) return false;
+        }
+        return true;
+      });
+
+      runsList.innerHTML = "";
+      if (filtered.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "runs-empty";
+        empty.textContent = runsData.length
+          ? "Ningún registro coincide con los filtros."
+          : "Todavía no hay ejecuciones registradas.";
+        runsList.appendChild(empty);
+        return;
+      }
+
+      filtered.forEach((run) => {
+        const key = runStatusKey(run.status);
+        const row = document.createElement("div");
+        row.className = `run-row is-${key}`;
+
+        const status = document.createElement("span");
+        status.className = "run-status";
+        status.textContent = key === "running" ? "En curso" : key === "ok" ? "OK" : "Error";
+
+        const body = document.createElement("div");
+        body.className = "run-body";
+
+        const top = document.createElement("div");
+        top.className = "run-top";
+        const label = document.createElement("span");
+        label.className = "run-label";
+        label.textContent = run.label || "Trabajo";
+        const when = document.createElement("span");
+        when.className = "run-when";
+        const whenParts = [formatWhen(run.startedAt || run.createdAt)];
+        const dur = formatRunsDuration(run);
+        if (dur) whenParts.push(dur);
+        else if (key === "running" && run.total > 1) whenParts.push(`${run.current}/${run.total}`);
+        when.textContent = whenParts.filter(Boolean).join(" · ");
+        top.appendChild(label);
+        top.appendChild(when);
+
+        const sub = document.createElement("div");
+        sub.className = "run-sub";
+        sub.textContent = [kindLabel(run.kind), run.artist, run.album || run.itemTitle]
+          .filter(Boolean)
+          .join(" · ");
+
+        body.appendChild(top);
+        body.appendChild(sub);
+
+        if (run.detail && run.detail !== "Completado") {
+          const detail = document.createElement("div");
+          detail.className = "run-detail";
+          detail.textContent = run.detail;
+          body.appendChild(detail);
+        }
+
+        row.appendChild(status);
+        row.appendChild(body);
+
+        if (run.itemId) {
+          const openBtn = document.createElement("button");
+          openBtn.type = "button";
+          openBtn.className = "run-open";
+          openBtn.textContent = "Abrir";
+          openBtn.addEventListener("click", () => navigateToItem(run.itemId));
+          row.appendChild(openBtn);
+        }
+
+        runsList.appendChild(row);
+      });
+    }
+
+    async function loadRuns() {
+      try {
+        const data = await fetchRuns();
+        runsData = data.runs || [];
+        renderRunsList();
+      } catch (err) {
+        runsList.innerHTML = "";
+        const errorEl = document.createElement("div");
+        errorEl.className = "runs-empty is-error";
+        errorEl.textContent = `No se pudo cargar el historial: ${err.message}`;
+        runsList.appendChild(errorEl);
+      }
+    }
+
+    runsRefresh = loadRuns;
+    updateRunsStatusPills();
+    loadRuns();
+
     const saveStatus = document.createElement("div");
     saveStatus.className = "modal-status is-error";
     saveStatus.hidden = true;
@@ -546,6 +862,7 @@ export function mountSettings(container, { onBack, onSaved }) {
     content.appendChild(whisperCard);
     content.appendChild(mediaCard);
     content.appendChild(playerCard);
+    content.appendChild(runsCard);
     content.appendChild(saveStatus);
     content.appendChild(footerBar);
 
@@ -568,6 +885,13 @@ export function mountSettings(container, { onBack, onSaved }) {
       whisperCard.hidden = next !== "whisper";
       mediaCard.hidden = next !== "media";
       playerCard.hidden = next !== "player";
+      runsCard.hidden = next !== "runs";
+      footerBar.hidden = next === "runs";
+      if (next === "runs") {
+        startRunsPolling();
+      } else {
+        stopRunsPolling();
+      }
     }
 
     function collectPayload() {
@@ -660,6 +984,7 @@ export function mountSettings(container, { onBack, onSaved }) {
   return {
     unmount() {
       if (saveBannerTimer) clearTimeout(saveBannerTimer);
+      stopRunsPolling();
     },
   };
 }

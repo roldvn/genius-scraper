@@ -1,5 +1,6 @@
 import {
   searchGenius,
+  searchMedia,
   submitAddAlbum,
   submitAddSong,
   submitImportUrl,
@@ -54,7 +55,7 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   const tabSearch = document.createElement("button");
   tabSearch.type = "button";
   tabSearch.className = "modal-tab is-active";
-  tabSearch.textContent = "Buscar en Genius";
+  tabSearch.textContent = "Buscar";
   const tabUrl = document.createElement("button");
   tabUrl.type = "button";
   tabUrl.className = "modal-tab";
@@ -71,7 +72,7 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   const body = document.createElement("div");
   body.className = "modal-body";
 
-  // --- Tab 1: Genius Search ---
+  // --- Tab 1: Búsqueda multi-fuente (Genius + SoundCloud / YouTube) ---
   const searchPane = document.createElement("div");
   searchPane.className = "field-group";
   searchPane.style.gap = "12px";
@@ -82,7 +83,25 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   const queryInput = document.createElement("input");
   queryInput.type = "search";
   queryInput.className = "field-input";
-  queryInput.placeholder = "Ej: Rosalía Motomami, C. Tangana, Bad Bunny...";
+  queryInput.placeholder = "Ej: Cuervos bby demon, Rosalía Motomami...";
+
+  const searchOptionsRow = document.createElement("div");
+  searchOptionsRow.className = "search-bar-row";
+
+  const sourceSelect = document.createElement("select");
+  sourceSelect.className = "field-select";
+  sourceSelect.style.width = "190px";
+  [
+    ["all", "Todo (Genius + SoundCloud)"],
+    ["genius", "Genius"],
+    ["soundcloud", "SoundCloud"],
+    ["youtube", "YouTube"],
+  ].forEach(([val, lbl]) => {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = lbl;
+    sourceSelect.appendChild(opt);
+  });
 
   const kindSelect = document.createElement("select");
   kindSelect.className = "field-select";
@@ -99,17 +118,20 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
   });
 
   searchBarRow.appendChild(queryInput);
-  searchBarRow.appendChild(kindSelect);
+  searchOptionsRow.appendChild(sourceSelect);
+  searchOptionsRow.appendChild(kindSelect);
 
   const resultsBox = document.createElement("div");
   resultsBox.className = "search-results";
   const initialMsg = document.createElement("div");
   initialMsg.style.color = "var(--muted)";
   initialMsg.style.fontSize = "0.86rem";
-  initialMsg.textContent = "Escribe para buscar álbumes o canciones en Genius.";
+  initialMsg.textContent =
+    "Busca en Genius, SoundCloud (yt-dlp) o YouTube. Pega una URL en la pestaña Streaming para importar directo.";
   resultsBox.appendChild(initialMsg);
 
   searchPane.appendChild(searchBarRow);
+  searchPane.appendChild(searchOptionsRow);
   searchPane.appendChild(resultsBox);
 
   // --- Tab 2: URL / Streaming (Spotify, SoundCloud, YouTube, Genius or Manual) ---
@@ -423,98 +445,201 @@ export function openAddModal(modalRoot, { onJobSubmitted }) {
     }
   }
 
+  let searchSeq = 0;
+
+  function formatDuration(sec) {
+    if (typeof sec !== "number" || !isFinite(sec) || sec <= 0) return "";
+    const m = Math.floor(sec / 60);
+    const s = Math.round(sec % 60);
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  async function triggerMediaImport(hit) {
+    try {
+      showStatus("Enviando importación...", "running");
+      const resp = await submitImportUrl({
+        url: hit.url,
+        artist: hit.artist || null,
+        title: hit.title || null,
+        syncAudio: syncCheck.checked,
+        tryGenius: true,
+        transcribeIfMissing: syncCheck.checked,
+      });
+      activeJobId = resp.jobId;
+      showStatus("Importando en segundo plano...", "running");
+      if (onJobSubmitted) onJobSubmitted(resp.job);
+    } catch (err) {
+      showStatus(err.message || "Error al importar", "error");
+    }
+  }
+
+  function renderHit(hit) {
+    const row = document.createElement("div");
+    row.className = "search-hit";
+
+    const cov = document.createElement("div");
+    cov.className = "search-hit-cover";
+    if (hit.coverUrl) {
+      const img = document.createElement("img");
+      img.src = hit.coverUrl;
+      img.alt = hit.title;
+      cov.appendChild(img);
+    }
+
+    const info = document.createElement("div");
+    info.className = "search-hit-info";
+    const title = document.createElement("div");
+    title.className = "search-hit-title";
+    title.textContent = hit.title;
+
+    const meta = document.createElement("div");
+    meta.className = "search-hit-meta";
+    const badge = document.createElement("span");
+    badge.className = "search-hit-type";
+    const source = hit.source || "genius";
+    if (source === "genius") {
+      badge.textContent = hit.type === "album" ? "Álbum" : "Canción";
+    } else {
+      badge.textContent = source === "soundcloud" ? "SoundCloud" : "YouTube";
+    }
+    meta.appendChild(badge);
+    const bits = [hit.artist];
+    if (source === "genius" && hit.year) bits.push(hit.year);
+    if (source !== "genius" && hit.duration) bits.push(formatDuration(hit.duration));
+    meta.appendChild(document.createTextNode(bits.filter(Boolean).join(" · ")));
+
+    info.appendChild(title);
+    info.appendChild(meta);
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "search-hit-btn";
+    addBtn.textContent = "Añadir";
+    addBtn.addEventListener("click", () => {
+      if (source === "genius") {
+        triggerGeniusImport(hit.type, {
+          url: hit.url,
+          artist: hit.artist,
+          title: hit.title,
+          syncAudio: syncCheck.checked,
+        });
+      } else {
+        triggerMediaImport(hit);
+      }
+    });
+
+    row.appendChild(cov);
+    row.appendChild(info);
+    row.appendChild(addBtn);
+    return row;
+  }
+
+  function renderGroup(title, list) {
+    if (!list.length) return;
+    if (title) {
+      const heading = document.createElement("div");
+      heading.className = "search-group-title";
+      heading.textContent = `${title} · ${list.length}`;
+      resultsBox.appendChild(heading);
+    }
+    list.forEach((hit) => resultsBox.appendChild(renderHit(hit)));
+  }
+
   async function runSearch() {
     const q = queryInput.value.trim();
+    const seq = ++searchSeq;
     if (!q) {
       resultsBox.innerHTML = "";
       resultsBox.appendChild(initialMsg);
       return;
     }
+    const source = sourceSelect.value;
+    kindSelect.style.display = source === "soundcloud" || source === "youtube" ? "none" : "";
+
     resultsBox.innerHTML = "";
     const loading = document.createElement("div");
     loading.style.color = "var(--muted)";
     loading.style.fontSize = "0.86rem";
-    loading.textContent = "Buscando en Genius...";
+    loading.textContent =
+      source === "genius"
+        ? "Buscando en Genius..."
+        : source === "soundcloud"
+          ? "Buscando en SoundCloud..."
+          : source === "youtube"
+            ? "Buscando en YouTube..."
+            : "Buscando en Genius y SoundCloud...";
     resultsBox.appendChild(loading);
 
+    let geniusHits = [];
+    let mediaHits = [];
+    let mediaSource = "soundcloud";
+    let errorMsg = "";
     try {
-      const data = await searchGenius(q, searchFilter);
-      const hits = data.results || [];
-      resultsBox.innerHTML = "";
-      if (hits.length === 0) {
-        const none = document.createElement("div");
-        none.style.color = "var(--muted)";
-        none.style.fontSize = "0.86rem";
-        none.textContent = "Sin resultados en Genius. Prueba la pestaña URL / Streaming o Audio local.";
-        resultsBox.appendChild(none);
-        return;
-      }
-
-      hits.forEach((hit) => {
-        const row = document.createElement("div");
-        row.className = "search-hit";
-
-        const cov = document.createElement("div");
-        cov.className = "search-hit-cover";
-        if (hit.coverUrl) {
-          const img = document.createElement("img");
-          img.src = hit.coverUrl;
-          img.alt = hit.title;
-          cov.appendChild(img);
+      if (source === "genius") {
+        const data = await searchGenius(q, searchFilter);
+        geniusHits = (data.results || []).map((h) => ({ ...h, source: "genius" }));
+      } else if (source === "soundcloud" || source === "youtube") {
+        mediaSource = source;
+        const data = await searchMedia(q, source, 20);
+        mediaHits = data.results || [];
+      } else {
+        const [geniusRes, scRes] = await Promise.allSettled([
+          searchGenius(q, searchFilter),
+          searchMedia(q, "soundcloud", 20),
+        ]);
+        if (geniusRes.status === "fulfilled") {
+          geniusHits = (geniusRes.value.results || []).map((h) => ({
+            ...h,
+            source: "genius",
+          }));
         }
-
-        const info = document.createElement("div");
-        info.className = "search-hit-info";
-        const title = document.createElement("div");
-        title.className = "search-hit-title";
-        title.textContent = hit.title;
-
-        const meta = document.createElement("div");
-        meta.className = "search-hit-meta";
-        const badge = document.createElement("span");
-        badge.className = "search-hit-type";
-        badge.textContent = hit.type === "album" ? "Álbum" : "Canción";
-        meta.appendChild(badge);
-        meta.appendChild(
-          document.createTextNode(hit.year ? `${hit.artist} · ${hit.year}` : hit.artist)
-        );
-
-        info.appendChild(title);
-        info.appendChild(meta);
-
-        const addBtn = document.createElement("button");
-        addBtn.type = "button";
-        addBtn.className = "search-hit-btn";
-        addBtn.textContent = "Añadir";
-        addBtn.addEventListener("click", () => {
-          triggerGeniusImport(hit.type, {
-            url: hit.url,
-            artist: hit.artist,
-            title: hit.title,
-            syncAudio: syncCheck.checked,
-          });
-        });
-
-        row.appendChild(cov);
-        row.appendChild(info);
-        row.appendChild(addBtn);
-        resultsBox.appendChild(row);
-      });
+        if (scRes.status === "fulfilled") {
+          mediaHits = scRes.value.results || [];
+        } else if (geniusRes.status !== "fulfilled") {
+          errorMsg = scRes.reason?.message || "Error al buscar";
+        }
+      }
     } catch (err) {
-      resultsBox.innerHTML = "";
-      const errEl = document.createElement("div");
-      errEl.style.color = "#f39a90";
-      errEl.style.fontSize = "0.86rem";
-      errEl.textContent = `Error al buscar: ${err.message}`;
-      resultsBox.appendChild(errEl);
+      errorMsg = err.message || "Error al buscar";
     }
+
+    if (seq !== searchSeq) return;
+
+    resultsBox.innerHTML = "";
+    if (geniusHits.length === 0 && mediaHits.length === 0) {
+      const none = document.createElement("div");
+      none.style.color = errorMsg ? "#f39a90" : "var(--muted)";
+      none.style.fontSize = "0.86rem";
+      none.textContent = errorMsg
+        ? `Error al buscar: ${errorMsg}`
+        : "Sin resultados. Prueba otra fuente (SoundCloud/YouTube) o pega la URL en Streaming.";
+      resultsBox.appendChild(none);
+      return;
+    }
+    const grouped = source === "all";
+    renderGroup(grouped ? (mediaSource === "youtube" ? "YouTube" : "SoundCloud") : "", mediaHits);
+    renderGroup(grouped ? "Genius" : "", geniusHits);
   }
 
-  queryInput.addEventListener("input", () => {
+  function scheduleSearch() {
     if (searchTimer) clearTimeout(searchTimer);
-    searchTimer = setTimeout(runSearch, 320);
-  });
+    const source = sourceSelect.value;
+    const delay = source === "genius" ? 320 : 650;
+    const q = queryInput.value.trim();
+    if (q.length < 2) {
+      resultsBox.innerHTML = "";
+      resultsBox.appendChild(initialMsg);
+      return;
+    }
+    searchTimer = setTimeout(runSearch, delay);
+  }
 
+  queryInput.addEventListener("input", scheduleSearch);
+  sourceSelect.addEventListener("change", () => {
+    kindSelect.style.display =
+      sourceSelect.value === "soundcloud" || sourceSelect.value === "youtube" ? "none" : "";
+    if (queryInput.value.trim()) runSearch();
+  });
   kindSelect.addEventListener("change", () => {
     searchFilter = kindSelect.value;
     if (queryInput.value.trim()) runSearch();

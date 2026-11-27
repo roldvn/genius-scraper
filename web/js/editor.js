@@ -5,31 +5,54 @@ import {
   deleteTrackAudio,
   fetchItem,
   fetchTrackDiff,
+  formatTrackLyrics,
   refreshItemCover,
   refreshTrackGenius,
   revertTrackToGenius,
+  submitTranscribeTrack,
   updateItemMetadata,
   updateTrackLyrics,
   uploadItemCover,
 } from "./api.js";
+import { confirmDialog } from "./dialog.js";
 import { icon } from "./icons.js";
+import { mountTimingPanel } from "./timing.js";
 import {
+  appState,
   createCoverElement,
   navigateToItem,
   navigateToLibrary,
-  navigateToTranscribe,
 } from "./state.js";
 
 function pad2(n) {
   return String(n).padStart(2, "0");
 }
 
-export function mountEditor(container, itemId, initialTrackNumber, { onBack, onItemChanged }) {
+function formatClock(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return "00:00";
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${pad2(m)}:${pad2(s)}`;
+}
+
+export function mountEditor(
+  container,
+  itemId,
+  initialTrackNumber,
+  { onBack, onItemChanged, initialTab, onJobStarted }
+) {
   let item = null;
-  let activeTab = "details"; // "details" | "lyrics" | "diff"
+  let activeTab = initialTab === "timing" ? "timing" : "details"; // "details" | "lyrics" | "diff"
   let selectedTrackNum = initialTrackNumber || 1;
   let diffPayload = null;
   let feedbackTimer = null;
+  let lyricsTextarea = null;
+  let editsAudio = null;
+  let currentLineIndex = -1;
+  let stopAt = null;
+  let diffRowByLine = new Map();
+  let activeDiffRowEl = null;
+  let timingPanel = null;
 
   const shell = document.createElement("div");
   shell.className = "editor-shell";
@@ -71,13 +94,6 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
   savedPill.hidden = true;
   savedPill.textContent = "Guardado";
 
-  const studioBtn = document.createElement("button");
-  studioBtn.type = "button";
-  studioBtn.className = "secondary-btn";
-  studioBtn.appendChild(icon("mic", 14));
-  studioBtn.appendChild(document.createTextNode("Estudio de transcripción"));
-  studioBtn.addEventListener("click", () => navigateToTranscribe(itemId, selectedTrackNum));
-
   const openPlayerBtn = document.createElement("button");
   openPlayerBtn.type = "button";
   openPlayerBtn.className = "secondary-btn";
@@ -86,7 +102,6 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
   openPlayerBtn.addEventListener("click", () => navigateToItem(itemId, selectedTrackNum));
 
   rightBar.appendChild(savedPill);
-  rightBar.appendChild(studioBtn);
   rightBar.appendChild(openPlayerBtn);
 
   topbar.appendChild(topLeft);
@@ -98,6 +113,7 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     ["details", "Detalles y portada", "disc"],
     ["lyrics", "Editar letra", "edit"],
     ["diff", "Comparar con Genius", "gitCompare"],
+    ["timing", "Tiempos", "mic"],
   ];
   const tabBtns = {};
   tabDefs.forEach(([key, lbl, ic]) => {
@@ -118,8 +134,119 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
   loadingCard.textContent = "Cargando datos...";
   body.appendChild(loadingCard);
 
+  // --- Mini reproductor persistente (editar con audio) ---
+  const audioBar = document.createElement("div");
+  audioBar.className = "editor-player";
+
+  const playToggle = document.createElement("button");
+  playToggle.type = "button";
+  playToggle.className = "editor-player-toggle";
+  playToggle.title = "Reproducir / pausar";
+  playToggle.setAttribute("aria-label", "Reproducir / pausar");
+  playToggle.appendChild(icon("play", 18));
+  playToggle.addEventListener("click", toggleEditorPlayback);
+
+  const playerMeta = document.createElement("div");
+  playerMeta.className = "editor-player-meta";
+  const playerTrackName = document.createElement("div");
+  playerTrackName.className = "editor-player-track";
+  playerTrackName.textContent = "Sin pista";
+  const playerTime = document.createElement("div");
+  playerTime.className = "editor-player-time";
+  playerTime.textContent = "00:00 / 00:00";
+  playerMeta.appendChild(playerTrackName);
+  playerMeta.appendChild(playerTime);
+
+  const seekRange = document.createElement("input");
+  seekRange.type = "range";
+  seekRange.className = "editor-player-seek";
+  seekRange.min = "0";
+  seekRange.max = "1000";
+  seekRange.value = "0";
+  seekRange.setAttribute("aria-label", "Posición del audio");
+  seekRange.addEventListener("input", () => {
+    if (!editsAudio || !Number.isFinite(editsAudio.duration)) return;
+    editsAudio.currentTime = (Number(seekRange.value) / 1000) * editsAudio.duration;
+    updateEditorPlayerUI();
+  });
+
+  const playerActions = document.createElement("div");
+  playerActions.className = "editor-player-actions";
+
+  const prevLineBtn = document.createElement("button");
+  prevLineBtn.type = "button";
+  prevLineBtn.className = "editor-player-btn";
+  prevLineBtn.title = "Verso anterior";
+  prevLineBtn.setAttribute("aria-label", "Verso anterior");
+  prevLineBtn.appendChild(icon("skipBack", 15));
+  prevLineBtn.addEventListener("click", () => stepEditorLine(-1));
+
+  const playLineBtn = document.createElement("button");
+  playLineBtn.type = "button";
+  playLineBtn.className = "editor-player-line-btn";
+  playLineBtn.title = "Reproducir el verso bajo el cursor";
+  playLineBtn.appendChild(icon("play", 14));
+  playLineBtn.appendChild(document.createTextNode("Frase"));
+  playLineBtn.addEventListener("click", () => {
+    const idx =
+      activeTab === "lyrics" && lyricsTextarea
+        ? textareaLineIndex(lyricsTextarea)
+        : currentLineIndex;
+    if (idx >= 0) playEditorLine(idx);
+  });
+
+  const nextLineBtn = document.createElement("button");
+  nextLineBtn.type = "button";
+  nextLineBtn.className = "editor-player-btn";
+  nextLineBtn.title = "Verso siguiente";
+  nextLineBtn.setAttribute("aria-label", "Verso siguiente");
+  nextLineBtn.appendChild(icon("skipForward", 15));
+  nextLineBtn.addEventListener("click", () => stepEditorLine(1));
+
+  const stopLabel = document.createElement("label");
+  stopLabel.className = "editor-player-check";
+  const stopCheck = document.createElement("input");
+  stopCheck.type = "checkbox";
+  stopCheck.checked = true;
+  stopLabel.appendChild(stopCheck);
+  stopLabel.appendChild(document.createTextNode("Parar al final"));
+
+  const autoLabel = document.createElement("label");
+  autoLabel.className = "editor-player-check";
+  const autoCheck = document.createElement("input");
+  autoCheck.type = "checkbox";
+  autoLabel.appendChild(autoCheck);
+  autoLabel.appendChild(document.createTextNode("Auto al mover cursor"));
+
+  playerActions.appendChild(prevLineBtn);
+  playerActions.appendChild(playLineBtn);
+  playerActions.appendChild(nextLineBtn);
+  playerActions.appendChild(stopLabel);
+  playerActions.appendChild(autoLabel);
+
+  audioBar.appendChild(playToggle);
+  audioBar.appendChild(playerMeta);
+  audioBar.appendChild(seekRange);
+  audioBar.appendChild(playerActions);
+
+  editsAudio = new Audio();
+  editsAudio.preload = "metadata";
+  editsAudio.addEventListener("play", () => {
+    playToggle.replaceChildren(icon("pause", 18));
+  });
+  editsAudio.addEventListener("pause", () => {
+    playToggle.replaceChildren(icon("play", 18));
+  });
+  editsAudio.addEventListener("timeupdate", handleEditorTimeUpdate);
+  editsAudio.addEventListener("loadedmetadata", updateEditorPlayerUI);
+  editsAudio.addEventListener("ended", () => {
+    stopAt = null;
+    updateEditorPlayerUI();
+  });
+
   shell.appendChild(topbar);
   shell.appendChild(tabsRow);
+  shell.appendChild(audioBar);
   shell.appendChild(body);
 
   container.innerHTML = "";
@@ -139,8 +266,252 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     return tracks.find((t) => t.number === selectedTrackNum) || tracks[0] || null;
   }
 
+  function normalizeLineText(text) {
+    return (text || "")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function linesToRawText(lines) {
+    const out = [];
+    let activeSection = null;
+    (lines || []).forEach((line, idx) => {
+      const section = line.section;
+      const sectionStart = Boolean(line.sectionStart);
+      if (section && (sectionStart || (idx === 0 && section !== activeSection) || section !== activeSection)) {
+        if (out.length) out.push("");
+        out.push(`[${section}]`);
+        activeSection = section;
+      } else if (section == null && activeSection != null) {
+        if (out.length) out.push("");
+        activeSection = null;
+      }
+      out.push(line.text || "");
+    });
+    return out.join("\n").trim();
+  }
+
+  function mapRawLines(rawText, lines) {
+    const raw = (rawText || "").split("\n");
+    const map = new Array(raw.length).fill(null);
+    let lineIdx = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const trimmed = raw[i].trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith("[") && trimmed.endsWith("]")) continue;
+      if (lineIdx < lines.length) {
+        map[i] = lineIdx;
+        lineIdx += 1;
+      }
+    }
+    return map;
+  }
+
+  function resolveLineIndex(text, approx, lines) {
+    const norm = normalizeLineText(text);
+    if (norm) {
+      let best = -1;
+      let bestDist = Infinity;
+      lines.forEach((line, i) => {
+        if (normalizeLineText(line.text) !== norm) return;
+        const dist = Math.abs(i - approx);
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = i;
+        }
+      });
+      if (best >= 0) return best;
+    }
+    return approx >= 0 && approx < lines.length ? approx : -1;
+  }
+
+  function textareaLineIndex(textarea) {
+    const lines = currentTrack()?.lines || [];
+    if (!textarea || !lines.length) return -1;
+    const value = textarea.value || "";
+    const pos = textarea.selectionStart || 0;
+    const rawLines = value.split("\n");
+    const rawIndex = value.slice(0, pos).split("\n").length - 1;
+    const map = mapRawLines(value, lines);
+    const approx = map[rawIndex] ?? -1;
+    if (approx >= 0) {
+      return resolveLineIndex(rawLines[rawIndex] || "", approx, lines);
+    }
+    for (let i = rawIndex + 1; i < map.length; i++) {
+      if (map[i] != null) return map[i];
+    }
+    for (let i = rawIndex - 1; i >= 0; i--) {
+      if (map[i] != null) return map[i];
+    }
+    return -1;
+  }
+
+  function diffRowLineIndex(row) {
+    const track = currentTrack();
+    const lines = track?.lines || [];
+    if (!lines.length || row.left == null) return -1;
+    const rawText = track.rawText || linesToRawText(lines);
+    const map = mapRawLines(rawText, lines);
+    let approx = -1;
+    if (row.leftNum) {
+      const rawIdx = row.leftNum - 1;
+      approx = map[rawIdx] ?? -1;
+      if (approx < 0) {
+        for (let i = rawIdx + 1; i < map.length; i++) {
+          if (map[i] != null) {
+            approx = map[i];
+            break;
+          }
+        }
+      }
+      if (approx < 0) {
+        for (let i = rawIdx - 1; i >= 0; i--) {
+          if (map[i] != null) {
+            approx = map[i];
+            break;
+          }
+        }
+      }
+    }
+    return resolveLineIndex(row.left, approx, lines);
+  }
+
+  function editorOffset() {
+    const value = Number(appState.playerSettings?.defaultOffset ?? 0);
+    return Number.isFinite(value) ? value : 0;
+  }
+
+  function isTimedLine(line) {
+    return Number.isFinite(Number(line?.start));
+  }
+
+  function editorLineIndexAt(t) {
+    const lines = currentTrack()?.lines || [];
+    let idx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const start = Number(lines[i].start);
+      if (!Number.isFinite(start)) continue;
+      if (start <= t) idx = i;
+      else break;
+    }
+    return idx;
+  }
+
+  function highlightDiffRow(index) {
+    if (activeDiffRowEl) activeDiffRowEl.classList.remove("is-playing");
+    activeDiffRowEl = diffRowByLine.get(index) || null;
+    if (activeDiffRowEl) activeDiffRowEl.classList.add("is-playing");
+  }
+
+  function setEditorTrack(track) {
+    const src = track?.audioSrc || "";
+    playerTrackName.textContent = track ? track.title : "Sin pista";
+    const hasAudio = Boolean(src);
+    const hasLines = (track?.lines || []).some(isTimedLine);
+    playToggle.disabled = !hasAudio;
+    seekRange.disabled = !hasAudio;
+    prevLineBtn.disabled = !hasAudio || !hasLines;
+    nextLineBtn.disabled = !hasAudio || !hasLines;
+    playLineBtn.disabled = !hasAudio || !hasLines;
+
+    if (src) {
+      if (editsAudio.getAttribute("src") !== src) {
+        editsAudio.pause();
+        editsAudio.setAttribute("src", src);
+        editsAudio.load();
+        playToggle.replaceChildren(icon("play", 18));
+      }
+    } else {
+      editsAudio.pause();
+      editsAudio.removeAttribute("src");
+      editsAudio.load();
+      playToggle.replaceChildren(icon("play", 18));
+    }
+
+    currentLineIndex = -1;
+    stopAt = null;
+    activeDiffRowEl = null;
+    updateEditorPlayerUI();
+  }
+
+  function updateEditorPlayerUI() {
+    const duration = Number.isFinite(editsAudio?.duration) ? editsAudio.duration : 0;
+    const current = Number.isFinite(editsAudio?.currentTime) ? editsAudio.currentTime : 0;
+    const lines = currentTrack()?.lines || [];
+    let suffix = "";
+    if (lines.length) {
+      const playing = editorLineIndexAt(current + editorOffset());
+      if (playing >= 0) suffix = ` · verso ${playing + 1}/${lines.length}`;
+    }
+    playerTime.textContent = `${formatClock(current)} / ${formatClock(duration)}${suffix}`;
+    if (duration > 0) {
+      seekRange.value = String(Math.round((current / duration) * 1000));
+    }
+    playLineBtn.disabled = !editsAudio?.getAttribute("src") || !lines.some(isTimedLine);
+  }
+
+  function handleEditorTimeUpdate() {
+    if (stopAt != null && editsAudio.currentTime >= stopAt - 0.03) {
+      editsAudio.pause();
+      stopAt = null;
+    }
+    updateEditorPlayerUI();
+    const playing = editorLineIndexAt(editsAudio.currentTime + editorOffset());
+    if (playing >= 0) {
+      currentLineIndex = playing;
+      highlightDiffRow(playing);
+    }
+  }
+
+  function toggleEditorPlayback() {
+    if (!editsAudio?.getAttribute("src")) return;
+    if (editsAudio.paused) {
+      stopAt = null;
+      editsAudio.play().catch(() => {});
+    } else {
+      editsAudio.pause();
+    }
+  }
+
+  function playEditorLine(index) {
+    const track = currentTrack();
+    const line = track?.lines?.[index];
+    if (!line || !track?.audioSrc) return;
+    const start = Number(line.start);
+    if (!Number.isFinite(start)) return;
+    const end = Number(line.end);
+    const offset = editorOffset();
+    editsAudio.currentTime = Math.max(0, start - offset + 0.02);
+    stopAt =
+      stopCheck.checked && Number.isFinite(end) && end > start
+        ? Math.max(0, end - offset)
+        : null;
+    currentLineIndex = index;
+    updateEditorPlayerUI();
+    highlightDiffRow(index);
+    editsAudio.play().catch(() => {});
+  }
+
+  function stepEditorLine(delta) {
+    const lines = currentTrack()?.lines || [];
+    if (!lines.length) return;
+    let base = currentLineIndex;
+    if (base < 0) base = editorLineIndexAt(editsAudio.currentTime + editorOffset());
+    const next = Math.min(lines.length - 1, Math.max(0, (base < 0 ? 0 : base) + delta));
+    playEditorLine(next);
+  }
+
   function switchTab(next) {
+    if (next !== "timing" && timingPanel) {
+      timingPanel.unmount();
+      timingPanel = null;
+    }
     activeTab = next;
+    if (next !== "lyrics") lyricsTextarea = null;
+    audioBar.hidden = next === "timing";
     Object.entries(tabBtns).forEach(([k, btn]) => {
       btn.classList.toggle("is-active", k === next);
     });
@@ -257,7 +628,12 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
       removeCoverBtn.appendChild(icon("trash", 14));
       removeCoverBtn.appendChild(document.createTextNode("Quitar portada"));
       removeCoverBtn.addEventListener("click", async () => {
-        if (!window.confirm("¿Quitar la portada actual?")) return;
+        const confirmed = await confirmDialog({
+          title: "Quitar portada",
+          message: "¿Quitar la portada actual?",
+          confirmLabel: "Quitar",
+        });
+        if (!confirmed) return;
         removeCoverBtn.disabled = true;
         try {
           item = await deleteItemCover(item.id);
@@ -352,7 +728,12 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
           delAudioBtn.title = "Eliminar audio y marcas de tiempo de esta pista";
           delAudioBtn.appendChild(icon("volumeX", 14));
           delAudioBtn.addEventListener("click", async () => {
-            if (!window.confirm(`¿Eliminar el audio descargado de "${t.title}"? Se conservará la letra.`)) return;
+            const confirmed = await confirmDialog({
+              title: "Eliminar audio",
+              message: `¿Eliminar el audio descargado de "${t.title}"? Se conservará la letra.`,
+              confirmLabel: "Eliminar audio",
+            });
+            if (!confirmed) return;
             try {
               item = await deleteTrackAudio(item.id, t.number);
               showSaved("Audio de pista eliminado");
@@ -373,7 +754,12 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
           delTrackBtn.title = "Eliminar pista del álbum";
           delTrackBtn.appendChild(icon("trash", 14));
           delTrackBtn.addEventListener("click", async () => {
-            if (!window.confirm(`¿Eliminar definitivamente la pista "${t.title}" del álbum?`)) return;
+            const confirmed = await confirmDialog({
+              title: "Eliminar pista",
+              message: `¿Eliminar definitivamente la pista "${t.title}" del álbum?`,
+              confirmLabel: "Eliminar pista",
+            });
+            if (!confirmed) return;
             try {
               item = await deleteTrack(item.id, t.number);
               if (selectedTrackNum > item.tracks.length) {
@@ -432,6 +818,7 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
         heading.textContent = `${item.artist} — ${item.title}`;
         showSaved("Detalles guardados");
         if (onItemChanged) await onItemChanged(item);
+        setEditorTrack(currentTrack());
         renderActiveTab();
       } catch (err) {
         errMsg.hidden = false;
@@ -468,7 +855,12 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     delItemBtn.appendChild(icon("trash", 14));
     delItemBtn.appendChild(document.createTextNode("Eliminar ítem"));
     delItemBtn.addEventListener("click", async () => {
-      if (!window.confirm(`¿Eliminar definitivamente "${item.artist} — ${item.title}"?`)) return;
+      const confirmed = await confirmDialog({
+        title: "Eliminar ítem",
+        message: `¿Eliminar definitivamente "${item.artist} — ${item.title}"?`,
+        confirmLabel: "Eliminar",
+      });
+      if (!confirmed) return;
       delItemBtn.disabled = true;
       try {
         await deleteItem(item.id);
@@ -510,6 +902,7 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
       sel.addEventListener("change", () => {
         selectedTrackNum = Number.parseInt(sel.value, 10) || 1;
         diffPayload = null;
+        setEditorTrack(currentTrack());
         onChangeTrack();
       });
       picker.appendChild(sel);
@@ -549,6 +942,30 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     textarea.value = track?.rawText || "";
     textarea.placeholder = "[Verso 1]\nEscribe o pega la letra aquí...";
 
+    lyricsTextarea = textarea;
+    const syncCursorLine = () => {
+      const idx = textareaLineIndex(textarea);
+      if (idx === currentLineIndex) return;
+      currentLineIndex = idx;
+      updateEditorPlayerUI();
+      if (autoCheck.checked && idx >= 0) playEditorLine(idx);
+    };
+    textarea.addEventListener("click", syncCursorLine);
+    textarea.addEventListener("select", syncCursorLine);
+    textarea.addEventListener("focus", syncCursorLine);
+    textarea.addEventListener("keyup", (e) => {
+      if (["ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(e.key)) {
+        syncCursorLine();
+      }
+    });
+    textarea.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        const idx = textareaLineIndex(textarea);
+        if (idx >= 0) playEditorLine(idx);
+      }
+    });
+
     const errMsg = document.createElement("div");
     errMsg.className = "modal-status is-error";
     errMsg.hidden = true;
@@ -569,13 +986,70 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     openStudioBtn.type = "button";
     openStudioBtn.className = "secondary-btn";
     openStudioBtn.appendChild(icon("mic", 14));
-    openStudioBtn.appendChild(document.createTextNode("Transcribir con audio"));
-    openStudioBtn.addEventListener("click", () => {
-      if (track) navigateToTranscribe(item.id, track.number);
+    openStudioBtn.appendChild(document.createTextNode("Ajustar tiempos"));
+    openStudioBtn.addEventListener("click", () => switchTab("timing"));
+
+    const aiBtn = document.createElement("button");
+    aiBtn.type = "button";
+    aiBtn.className = "secondary-btn";
+    aiBtn.appendChild(icon("sparkles", 14));
+    aiBtn.appendChild(document.createTextNode("Formatear con IA"));
+    aiBtn.title = "Divide la transcripción en versos y secciones con Groq (no guarda)";
+    aiBtn.addEventListener("click", async () => {
+      if (!track) return;
+      aiBtn.disabled = true;
+      errMsg.hidden = false;
+      errMsg.className = "modal-status";
+      errMsg.textContent = "Formateando con IA (puede tardar unos segundos)...";
+      try {
+        const res = await formatTrackLyrics(item.id, track.number, textarea.value);
+        textarea.value = res.formatted || "";
+        errMsg.hidden = true;
+        showSaved("Letra formateada: revisa y guarda");
+      } catch (err) {
+        errMsg.className = "modal-status is-error";
+        errMsg.textContent = err.message || "No se pudo formatear la letra.";
+      } finally {
+        aiBtn.disabled = false;
+      }
+    });
+
+    const retranscribeBtn = document.createElement("button");
+    retranscribeBtn.type = "button";
+    retranscribeBtn.className = "secondary-btn";
+    retranscribeBtn.appendChild(icon("mic", 14));
+    retranscribeBtn.appendChild(document.createTextNode("Re-transcribir con Whisper"));
+    retranscribeBtn.disabled = !appState.syncReady;
+    retranscribeBtn.title = "Reemplaza la letra y los tiempos actuales por una nueva transcripción";
+    retranscribeBtn.addEventListener("click", async () => {
+      if (!track) return;
+      const ok = await confirmDialog({
+        title: "Re-transcribir con Whisper",
+        message: `Esto reemplazará la letra y los tiempos actuales de "${track.title}" por una nueva transcripción de Whisper. ¿Continuar?`,
+        confirmLabel: "Re-transcribir",
+      });
+      if (!ok) return;
+      retranscribeBtn.disabled = true;
+      errMsg.hidden = false;
+      errMsg.className = "modal-status";
+      errMsg.textContent = "Transcribiendo con Whisper...";
+      try {
+        const resp = await submitTranscribeTrack(item.id, track.number, {
+          forceTranscribe: true,
+        });
+        if (onJobStarted) onJobStarted(resp.job);
+      } catch (err) {
+        errMsg.className = "modal-status is-error";
+        errMsg.textContent = err.message || "No se pudo iniciar la transcripción.";
+      } finally {
+        retranscribeBtn.disabled = false;
+      }
     });
 
     leftBtns.appendChild(compareBtn);
     leftBtns.appendChild(openStudioBtn);
+    leftBtns.appendChild(aiBtn);
+    leftBtns.appendChild(retranscribeBtn);
 
     const rightBtns = document.createElement("div");
     rightBtns.className = "editor-btn-group";
@@ -595,9 +1069,11 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
         diffPayload = null;
         showSaved("Letra guardada");
         if (onItemChanged) await onItemChanged(item);
+        setEditorTrack(currentTrack());
         renderLyricsTab();
       } catch (err) {
         errMsg.hidden = false;
+        errMsg.className = "modal-status is-error";
         errMsg.textContent = err.message;
       } finally {
         saveLyricsBtn.disabled = false;
@@ -631,6 +1107,7 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     diffPayload = await fetchTrackDiff(item.id, selectedTrackNum);
     showSaved("Bloque aplicado");
     if (onItemChanged) await onItemChanged(item);
+    setEditorTrack(currentTrack());
     renderDiffContent();
   }
 
@@ -646,6 +1123,8 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
 
     const track = currentTrack();
     const diff = diffPayload?.diff;
+    diffRowByLine = new Map();
+    activeDiffRowEl = null;
 
     const toolbar = document.createElement("div");
     toolbar.className = "editor-action-row";
@@ -659,6 +1138,27 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     checkGeniusBtn.appendChild(icon("refreshCw", 14));
     checkGeniusBtn.appendChild(document.createTextNode("Consultar Genius ahora"));
     leftTools.appendChild(checkGeniusBtn);
+
+    const geniusQuery = `${item?.artist || ""} ${track?.title || ""}`.trim();
+    const geniusSearchLink = document.createElement("a");
+    geniusSearchLink.className = "secondary-btn";
+    geniusSearchLink.href = `https://genius.com/search?q=${encodeURIComponent(geniusQuery)}`;
+    geniusSearchLink.target = "_blank";
+    geniusSearchLink.rel = "noopener noreferrer";
+    geniusSearchLink.appendChild(icon("search", 14));
+    geniusSearchLink.appendChild(document.createTextNode("Buscar en Genius"));
+    leftTools.appendChild(geniusSearchLink);
+
+    if (diffPayload?.geniusUrl) {
+      const geniusPageLink = document.createElement("a");
+      geniusPageLink.className = "secondary-btn";
+      geniusPageLink.href = diffPayload.geniusUrl;
+      geniusPageLink.target = "_blank";
+      geniusPageLink.rel = "noopener noreferrer";
+      geniusPageLink.appendChild(icon("link", 14));
+      geniusPageLink.appendChild(document.createTextNode("Abrir en Genius"));
+      leftTools.appendChild(geniusPageLink);
+    }
 
     const rightTools = document.createElement("div");
     rightTools.className = "editor-btn-group";
@@ -687,9 +1187,11 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
         diffPayload = await refreshTrackGenius(item.id, track.number);
         item = await fetchItem(item.id);
         showSaved("Genius consultado");
+        setEditorTrack(currentTrack());
         renderDiffContent();
       } catch (err) {
         errMsg.hidden = false;
+        errMsg.className = "modal-status is-error";
         errMsg.textContent = err.message;
       } finally {
         checkGeniusBtn.disabled = false;
@@ -698,9 +1200,11 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
 
     revertBtn.addEventListener("click", async () => {
       if (!track) return;
-      const ok = window.confirm(
-        `¿Restaurar toda la letra de "${track.title}" a la versión de Genius? Se conservarán las marcas de tiempo.`
-      );
+      const ok = await confirmDialog({
+        title: "Volver a la letra de Genius",
+        message: `¿Restaurar toda la letra de "${track.title}" a la versión de Genius? Se conservarán las marcas de tiempo.`,
+        confirmLabel: "Restaurar",
+      });
       if (!ok) return;
       revertBtn.disabled = true;
       errMsg.hidden = true;
@@ -709,16 +1213,38 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
         diffPayload = await fetchTrackDiff(item.id, track.number);
         showSaved("Letra restaurada a Genius");
         if (onItemChanged) await onItemChanged(item);
+        setEditorTrack(currentTrack());
         renderDiffContent();
       } catch (err) {
         errMsg.hidden = false;
+        errMsg.className = "modal-status is-error";
         errMsg.textContent = err.message;
       } finally {
         revertBtn.disabled = false;
       }
     });
 
-    if (diff) {
+    if (!diffPayload?.hasGeniusSnapshot) {
+      const notice = document.createElement("div");
+      notice.className = "diff-banner";
+      const noticeText = document.createElement("div");
+      noticeText.style.color = "var(--muted)";
+      noticeText.style.fontSize = "0.86rem";
+      noticeText.style.lineHeight = "1.5";
+      noticeText.textContent =
+        "No hay copia de la letra de Genius para esta pista. La letra actual es tu transcripción de Whisper, no una letra de Genius. Comprueba en Genius si la canción existe:";
+      const noticeLink = document.createElement("a");
+      noticeLink.className = "secondary-btn";
+      noticeLink.href = `https://genius.com/search?q=${encodeURIComponent(geniusQuery)}`;
+      noticeLink.target = "_blank";
+      noticeLink.rel = "noopener noreferrer";
+      noticeLink.style.marginTop = "10px";
+      noticeLink.appendChild(icon("search", 14));
+      noticeLink.appendChild(document.createTextNode("Buscar en Genius"));
+      notice.appendChild(noticeText);
+      notice.appendChild(noticeLink);
+      card.appendChild(notice);
+    } else if (diff) {
       const banner = document.createElement("div");
       banner.className = "diff-banner" + (diff.identical ? " is-identical" : "");
 
@@ -825,6 +1351,19 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
 
           rowEl.appendChild(leftCell);
           rowEl.appendChild(rightCell);
+
+          const lineIdx = diffRowLineIndex(r);
+          if (lineIdx >= 0) {
+            rowEl.classList.add("is-playable");
+            rowEl.title = "Reproducir este verso";
+            diffRowByLine.set(lineIdx, rowEl);
+            rowEl.addEventListener("click", () => {
+              currentLineIndex = lineIdx;
+              playEditorLine(lineIdx);
+              highlightDiffRow(lineIdx);
+            });
+          }
+
           blockEl.appendChild(rowEl);
         });
 
@@ -833,6 +1372,8 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
 
       card.appendChild(blocksWrap);
     }
+
+    highlightDiffRow(currentLineIndex);
 
     body.innerHTML = "";
     body.appendChild(card);
@@ -855,12 +1396,50 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     }
   }
 
+  function renderTimingTab() {
+    if (!item) return;
+    if (timingPanel) {
+      timingPanel.unmount();
+      timingPanel = null;
+    }
+    const track = currentTrack();
+    if (!track) return;
+
+    body.innerHTML = "";
+    audioBar.hidden = true;
+
+    const wrap = document.createElement("div");
+    wrap.className = "timing-tab";
+    wrap.appendChild(makeTrackPickerRow(() => renderTimingTab()));
+
+    const host = document.createElement("div");
+    wrap.appendChild(host);
+    body.appendChild(wrap);
+
+    timingPanel = mountTimingPanel(host, {
+      itemId: item.id,
+      track,
+      audio: editsAudio,
+      onJobStarted: onJobStarted || null,
+      async onSaved(updatedItem) {
+        item = updatedItem;
+        heading.textContent = `${item.artist} — ${item.title}`;
+        if (onItemChanged) await onItemChanged(item);
+        setEditorTrack(currentTrack());
+        showSaved("Tiempos guardados");
+      },
+    });
+  }
+
   function renderActiveTab() {
     if (!item) return;
+    audioBar.hidden = activeTab === "timing";
     if (activeTab === "details") {
       renderDetailsTab();
     } else if (activeTab === "lyrics") {
       renderLyricsTab();
+    } else if (activeTab === "timing") {
+      renderTimingTab();
     } else {
       loadAndRenderDiff();
     }
@@ -874,6 +1453,7 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
         selectedTrackNum = tracks[0].number;
       }
       heading.textContent = `${item.artist} — ${item.title}`;
+      setEditorTrack(currentTrack());
       renderActiveTab();
     })
     .catch((err) => {
@@ -890,8 +1470,23 @@ export function mountEditor(container, itemId, initialTrackNumber, { onBack, onI
     getItemId() {
       return itemId;
     },
+    updateItem(nextItem) {
+      item = nextItem;
+      heading.textContent = `${item.artist} — ${item.title}`;
+      setEditorTrack(currentTrack());
+      renderActiveTab();
+    },
     unmount() {
       if (feedbackTimer) clearTimeout(feedbackTimer);
+      if (timingPanel) {
+        timingPanel.unmount();
+        timingPanel = null;
+      }
+      if (editsAudio) {
+        editsAudio.pause();
+        editsAudio.removeAttribute("src");
+        editsAudio.load();
+      }
     },
   };
 }

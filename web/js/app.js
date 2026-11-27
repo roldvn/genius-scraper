@@ -6,16 +6,15 @@ import {
   submitSync,
 } from "./api.js";
 import { openAddModal } from "./add-modal.js";
+import { alertDialog, confirmDialog } from "./dialog.js";
 import { mountEditor } from "./editor.js";
 import { mountLibrary } from "./library.js";
 import { mountPlayer } from "./player.js";
 import { mountSettings } from "./settings.js";
-import { mountTranscribe } from "./transcribe.js";
 import {
   appState,
   navigateBackFromEditor,
   navigateBackFromSettings,
-  navigateBackFromTranscribe,
   navigateToLibrary,
   navigateToSettings,
   parseRoute,
@@ -134,7 +133,10 @@ async function handleSyncItem(item) {
     await submitSync(item.id, { onlyUnsynced: true });
     startPollingJobs();
   } catch (err) {
-    alert(err.message || "No se pudo iniciar la sincronización.");
+    await alertDialog({
+      title: "No se pudo sincronizar",
+      message: err.message || "No se pudo iniciar la sincronización.",
+    });
   }
 }
 
@@ -144,20 +146,28 @@ async function handleSyncFromPlayer(itemId, trackNumber) {
     await submitSync(itemId, body);
     startPollingJobs();
   } catch (err) {
-    alert(err.message || "No se pudo iniciar la sincronización.");
+    await alertDialog({
+      title: "No se pudo sincronizar",
+      message: err.message || "No se pudo iniciar la sincronización.",
+    });
   }
 }
 
 async function handleDeleteItem(item) {
-  const confirmed = window.confirm(
-    `¿Eliminar "${item.artist} — ${item.title}" de la biblioteca?`
-  );
+  const confirmed = await confirmDialog({
+    title: "Eliminar ítem",
+    message: `¿Eliminar "${item.artist} — ${item.title}" de la biblioteca?`,
+    confirmLabel: "Eliminar",
+  });
   if (!confirmed) return;
   try {
     await deleteItem(item.id);
     await refreshLibraryData();
   } catch (err) {
-    alert(err.message || "No se pudo eliminar.");
+    await alertDialog({
+      title: "No se pudo eliminar",
+      message: err.message || "No se pudo eliminar.",
+    });
   }
 }
 
@@ -177,24 +187,6 @@ async function renderRoute() {
     return;
   }
 
-  if (route.view === "transcribe") {
-    if (currentView) {
-      currentView.unmount();
-      currentView = null;
-    }
-    document.title = "Transcribir — Fonoteca";
-    currentView = mountTranscribe(appRoot, route.itemId, route.trackNumber, {
-      onBack: navigateBackFromTranscribe,
-      onJobStarted() {
-        startPollingJobs();
-      },
-      async onSaved() {
-        await refreshLibraryData();
-      },
-    });
-    return;
-  }
-
   if (route.view === "editor") {
     if (currentView) {
       currentView.unmount();
@@ -203,6 +195,10 @@ async function renderRoute() {
     document.title = "Editar — Fonoteca";
     currentView = mountEditor(appRoot, route.itemId, route.trackNumber, {
       onBack: navigateBackFromEditor,
+      initialTab: route.initialTab,
+      onJobStarted() {
+        startPollingJobs();
+      },
       async onItemChanged() {
         await refreshLibraryData();
       },

@@ -1,41 +1,6 @@
 import { icon } from "./icons.js";
 import { appState, createCoverElement, navigateToEditor, navigateToItem } from "./state.js";
 
-function createJobRow(job) {
-  const row = document.createElement("div");
-  row.className = "job-row";
-  if (job.status === "done") row.classList.add("is-done");
-  if (job.status === "error") row.classList.add("is-error");
-
-  const info = document.createElement("div");
-  info.className = "job-row-info";
-
-  const label = document.createElement("span");
-  label.className = "job-row-label";
-  label.textContent = job.label || "Trabajo";
-
-  const detail = document.createElement("span");
-  detail.className = "job-row-detail";
-  detail.textContent = job.detail || job.status;
-
-  info.appendChild(label);
-  info.appendChild(detail);
-  row.appendChild(info);
-
-  const actions = document.createElement("div");
-  actions.className = "job-row-actions";
-  if (job.status === "done" && job.itemId) {
-    const openBtn = document.createElement("button");
-    openBtn.type = "button";
-    openBtn.className = "job-link";
-    openBtn.textContent = "Abrir";
-    openBtn.addEventListener("click", () => navigateToItem(job.itemId));
-    actions.appendChild(openBtn);
-  }
-  row.appendChild(actions);
-  return row;
-}
-
 export function mountLibrary(container, callbacks) {
   const { onOpenAddModal, onOpenSettingsModal, onSyncItem, onDeleteItem } = callbacks;
 
@@ -125,9 +90,6 @@ export function mountLibrary(container, callbacks) {
   controls.appendChild(searchPill);
   controls.appendChild(pills);
 
-  const jobsBanner = document.createElement("div");
-  jobsBanner.className = "jobs-banner";
-
   const metaRow = document.createElement("div");
   metaRow.className = "library-meta-row";
   metaRow.style.padding = "0";
@@ -144,7 +106,6 @@ export function mountLibrary(container, callbacks) {
   gridWrap.style.marginTop = "20px";
 
   shell.appendChild(header);
-  shell.appendChild(jobsBanner);
   shell.appendChild(toolbar);
   shell.appendChild(gridWrap);
 
@@ -159,17 +120,6 @@ export function mountLibrary(container, callbacks) {
   function updatePills() {
     Object.entries(pillEls).forEach(([key, el]) => {
       el.classList.toggle("is-active", appState.filterType === key);
-    });
-  }
-
-  function renderJobs() {
-    jobsBanner.innerHTML = "";
-    const relevant = (appState.jobs || []).filter(
-      (j) => j.status === "queued" || j.status === "running" || j.status === "error"
-    );
-    jobsBanner.hidden = relevant.length === 0;
-    relevant.slice(0, 3).forEach((job) => {
-      jobsBanner.appendChild(createJobRow(job));
     });
   }
 
@@ -331,12 +281,10 @@ export function mountLibrary(container, callbacks) {
   }
 
   updatePills();
-  renderJobs();
   renderGrid();
 
   return {
     refresh() {
-      renderJobs();
       renderGrid();
     },
     unmount() {},

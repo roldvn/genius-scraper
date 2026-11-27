@@ -33,6 +33,11 @@ export function searchGenius(query, type = "all") {
   return request(`/api/search?${params.toString()}`);
 }
 
+export function searchMedia(query, source = "soundcloud", limit = 20) {
+  const params = new URLSearchParams({ q: query, source, limit: String(limit) });
+  return request(`/api/search/media?${params.toString()}`);
+}
+
 export function submitAddAlbum(body) {
   return request("/api/items/album", {
     method: "POST",
@@ -60,6 +65,14 @@ export function fetchJobs() {
 
 export function fetchJob(jobId) {
   return request(`/api/jobs/${encodeURIComponent(jobId)}`);
+}
+
+export function fetchRuns() {
+  return request("/api/runs");
+}
+
+export function clearRuns() {
+  return request("/api/runs", { method: "DELETE" });
 }
 
 export function fetchSettings() {
@@ -158,6 +171,13 @@ export function saveTrackTimedLines(itemId, trackNumber, lines) {
   return request(`/api/items/${encodeURIComponent(itemId)}/tracks/${trackNumber}/timed-lines`, {
     method: "PUT",
     body: JSON.stringify({ lines }),
+  });
+}
+
+export function formatTrackLyrics(itemId, trackNumber, rawText) {
+  return request(`/api/items/${encodeURIComponent(itemId)}/tracks/${trackNumber}/format-lyrics`, {
+    method: "POST",
+    body: JSON.stringify({ rawText }),
   });
 }
 

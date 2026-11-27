@@ -14,7 +14,6 @@ export const appState = {
   modalOpen: false,
   lastNonSettingsHash: "#/",
   lastNonEditorHash: "#/",
-  lastNonTranscribeHash: "#/",
 };
 
 export function parseRoute(hash = window.location.hash) {
@@ -22,17 +21,6 @@ export function parseRoute(hash = window.location.hash) {
   const parts = cleaned.split("/").filter(Boolean);
   if (parts[0] === "settings") {
     return { view: "settings" };
-  }
-  if (parts[0] === "transcribe" && parts[1]) {
-    const itemId = decodeURIComponent(parts[1]);
-    let trackNumber = 1;
-    if (parts[2] === "track" && parts[3]) {
-      const parsed = Number.parseInt(parts[3], 10);
-      if (Number.isFinite(parsed) && parsed > 0) {
-        trackNumber = parsed;
-      }
-    }
-    return { view: "transcribe", itemId, trackNumber };
   }
   if (parts[0] === "edit" && parts[1]) {
     const itemId = decodeURIComponent(parts[1]);
@@ -43,7 +31,8 @@ export function parseRoute(hash = window.location.hash) {
         trackNumber = parsed;
       }
     }
-    return { view: "editor", itemId, trackNumber };
+    const initialTab = parts[4] === "timing" ? "timing" : null;
+    return { view: "editor", itemId, trackNumber, initialTab };
   }
   if (parts[0] === "item" && parts[1]) {
     const itemId = decodeURIComponent(parts[1]);
@@ -96,23 +85,8 @@ export function navigateBackFromEditor(itemId) {
   }
 }
 
-export function navigateToTranscribe(itemId, trackNumber = 1) {
-  const cur = window.location.hash || "#/";
-  if (!cur.startsWith("#/transcribe")) {
-    appState.lastNonTranscribeHash = cur;
-  }
-  window.location.hash = `#/transcribe/${encodeURIComponent(itemId)}/track/${trackNumber || 1}`;
-}
-
-export function navigateBackFromTranscribe(itemId, trackNumber = 1) {
-  const target = appState.lastNonTranscribeHash;
-  if (target && !target.startsWith("#/transcribe")) {
-    window.location.hash = target;
-  } else if (itemId) {
-    window.location.hash = `#/item/${encodeURIComponent(itemId)}/track/${trackNumber || 1}`;
-  } else {
-    window.location.hash = "#/";
-  }
+export function navigateToTiming(itemId, trackNumber = 1) {
+  window.location.hash = `#/edit/${encodeURIComponent(itemId)}/track/${trackNumber || 1}/timing`;
 }
 
 export function navigateToItem(itemId, trackNumber = null) {

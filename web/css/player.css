@@ -348,6 +348,19 @@
   opacity: 0.65;
 }
 
+.lyric-row.is-next {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.lyric-row.is-next .lyric-text {
+  color: var(--muted);
+}
+
+.lyric-row.is-next .section-tag {
+  color: var(--subtle);
+}
+
 .lyric-row.is-current {
   opacity: 1;
   margin-top: 28px;
@@ -1007,4 +1020,25 @@
   .sleeve-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* --- Resaltado palabra a palabra --- */
+.lyric-word {
+  transition: color 90ms linear;
+}
+
+.lyric-row.is-current .lyric-word {
+  color: rgba(246, 244, 239, 0.34);
+}
+
+.lyric-row.is-current .lyric-word.is-sung {
+  color: var(--ink);
+}
+
+.lyric-row.is-current .lyric-word.is-active-word {
+  color: var(--accent);
+}
+
+.full-line .lyric-word.is-active-word {
+  color: var(--accent);
 }
