@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Comprobar sintaxis Python
+        run: python -m py_compile server.py cli.py main.py sync_track.py genius_scraper/*.py
+
+      - name: Comprobar sintaxis JavaScript
+        run: |
+          for file in web/js/*.js; do
+            node --input-type=module --check < "$file"
+          done
+
+      - name: Crear archivo de código
+        run: |
+          git archive --format=zip \
+            --prefix="genius-scraper-${GITHUB_REF_NAME}/" \
+            -o "genius-scraper-${GITHUB_REF_NAME}.zip" HEAD
+
+      - name: Publicar release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "genius-scraper-${GITHUB_REF_NAME}.zip" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
