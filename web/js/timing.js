@@ -55,6 +55,7 @@ function generateWords(line) {
 export function mountTimingPanel(host, { itemId, track, audio, onSaved, onJobStarted }) {
   let lines = JSON.parse(JSON.stringify(track?.lines || []));
   let activeIdx = 0;
+  let playingIdx = -1;
   let selectedWord = -1;
   let wordMode = false;
   let snapEnabled = true;
@@ -276,11 +277,42 @@ export function mountTimingPanel(host, { itemId, track, audio, onSaved, onJobSta
     snapBtn.classList.toggle("is-on", snapEnabled);
   }
 
+  function lineIndexAtTime(t) {
+    let idx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const start = Number(lines[i].start);
+      if (!Number.isFinite(start)) continue;
+      if (start <= t) idx = i;
+      else break;
+    }
+    return idx;
+  }
+
+  function updatePlayingHighlight(scroll = true) {
+    const idx = lineIndexAtTime(audio.currentTime || 0);
+    const changed = idx !== playingIdx;
+    if (changed && playingIdx >= 0 && rowRefs[playingIdx]) {
+      rowRefs[playingIdx].row.classList.remove("is-playing");
+    }
+    playingIdx = idx;
+    const refs = idx >= 0 ? rowRefs[idx] : null;
+    if (!refs) return;
+    refs.row.classList.add("is-playing");
+    if (changed && scroll && !audio.paused) {
+      requestAnimationFrame(() => {
+        refs.row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    }
+  }
+
   function updateSeekUI() {
     const duration =
       Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : track?.duration || 0;
     const current = audio.currentTime || 0;
-    timeCur.textContent = fmtStamp(current);
+    const playing = lineIndexAtTime(current);
+    const suffix =
+      playing >= 0 && lines.length ? ` · ${playing + 1}/${lines.length}` : "";
+    timeCur.textContent = `${fmtStamp(current)}${suffix}`;
     timeDur.textContent = fmtStamp(duration);
     const pct = duration > 0 ? Math.min(100, (current / duration) * 100) : 0;
     seekFill.style.width = `${pct.toFixed(2)}%`;
@@ -571,7 +603,10 @@ export function mountTimingPanel(host, { itemId, track, audio, onSaved, onJobSta
 
     lines.forEach((line, idx) => {
       const row = document.createElement("div");
-      row.className = "t-row" + (idx === activeIdx ? " is-active" : "");
+      row.className =
+        "t-row" +
+        (idx === activeIdx ? " is-active" : "") +
+        (idx === playingIdx ? " is-playing" : "");
 
       const timebox = document.createElement("div");
       timebox.className = "t-row-timebox";
@@ -720,10 +755,13 @@ export function mountTimingPanel(host, { itemId, track, audio, onSaved, onJobSta
       rowRefs[idx] = refs;
       listWrap.appendChild(row);
     });
+
+    updatePlayingHighlight(false);
   }
 
   function syncTick() {
     updateSeekUI();
+    updatePlayingHighlight();
     const current = audio.currentTime || 0;
     if (loopActive) {
       const line = lines[activeIdx];
@@ -912,7 +950,10 @@ export function mountTimingPanel(host, { itemId, track, audio, onSaved, onJobSta
     stopLoop();
   };
   const onAudioMeta = () => updateSeekUI();
-  const onAudioSeeked = () => updateSeekUI();
+  const onAudioSeeked = () => {
+    updateSeekUI();
+    updatePlayingHighlight(false);
+  };
 
   audio.addEventListener("play", onAudioPlay);
   audio.addEventListener("pause", onAudioPause);

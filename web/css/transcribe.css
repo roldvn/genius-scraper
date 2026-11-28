@@ -102,6 +102,23 @@
   background: var(--surface-raised);
 }
 
+.t-row.is-playing {
+  border-color: var(--accent);
+  background: linear-gradient(90deg, var(--accent-soft), var(--surface-raised) 55%);
+  box-shadow: 0 0 0 1px var(--accent), 0 10px 26px -18px var(--accent);
+}
+
+.t-row.is-playing .t-stamp-btn {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--surface-raised);
+}
+
+.t-row.is-playing .t-play-line {
+  background: var(--accent);
+  color: #fff;
+}
+
 .t-row-timebox {
   display: flex;
   align-items: center;
