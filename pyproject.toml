@@ -1,6 +1,6 @@
 [project]
 name = "stichos"
-version = "0.1.0"
+version = "0.2.0"
 description = "Biblioteca local de letras sincronizadas y reproductor tipo teleprompter."
 readme = "README.md"
 requires-python = ">=3.12"

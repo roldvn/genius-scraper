@@ -73,3 +73,7 @@ uv run cli.py backfill-words
 ## Datos
 
 `library/` contiene la configuración, los audios descargados y los metadatos de la biblioteca. Está excluido de Git.
+
+## Releases
+
+Las versiones se publican en [GitHub Releases](https://github.com/roldvn/stichos/releases).
