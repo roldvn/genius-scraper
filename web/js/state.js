@@ -22,6 +22,24 @@ export function parseRoute(hash = window.location.hash) {
   if (parts[0] === "settings") {
     return { view: "settings" };
   }
+  if (parts[0] === "share" && parts[1]) {
+    const itemId = decodeURIComponent(parts[1]);
+    let trackNumber = null;
+    let lineIndex = -1;
+    if (parts[2] === "track" && parts[3]) {
+      const parsed = Number.parseInt(parts[3], 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        trackNumber = parsed;
+      }
+    }
+    if (parts[4] === "line" && parts[5]) {
+      const parsed = Number.parseInt(parts[5], 10);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        lineIndex = parsed;
+      }
+    }
+    return { view: "share", itemId, trackNumber, lineIndex };
+  }
   if (parts[0] === "edit" && parts[1]) {
     const itemId = decodeURIComponent(parts[1]);
     let trackNumber = null;
@@ -63,6 +81,24 @@ export function navigateToSettings() {
 export function navigateBackFromSettings() {
   const target = appState.lastNonSettingsHash;
   window.location.hash = target && !target.startsWith("#/settings") ? target : "#/";
+}
+
+export function navigateToShare(itemId, trackNumber = null, lineIndex = -1) {
+  const base = `#/share/${encodeURIComponent(itemId)}`;
+  const withTrack = trackNumber ? `${base}/track/${trackNumber}` : base;
+  window.location.hash =
+    Number.isInteger(lineIndex) && lineIndex >= 0
+      ? `${withTrack}/line/${lineIndex}`
+      : withTrack;
+}
+
+export function navigateBackFromShare(itemId, trackNumber = null) {
+  if (!itemId) {
+    window.location.hash = "#/";
+    return;
+  }
+  const base = `#/item/${encodeURIComponent(itemId)}`;
+  window.location.hash = trackNumber ? `${base}/track/${trackNumber}` : base;
 }
 
 export function navigateToEditor(itemId, trackNumber = null) {

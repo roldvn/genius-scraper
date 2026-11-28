@@ -11,13 +11,15 @@ import { mountEditor } from "./editor.js";
 import { mountLibrary } from "./library.js";
 import { mountPlayer } from "./player.js";
 import { mountSettings } from "./settings.js";
-import { openShareModal } from "./share-modal.js";
+import { mountShareView } from "./share-view.js";
 import {
   appState,
   navigateBackFromEditor,
   navigateBackFromSettings,
+  navigateBackFromShare,
   navigateToLibrary,
   navigateToSettings,
+  navigateToShare,
   parseRoute,
 } from "./state.js";
 
@@ -118,13 +120,8 @@ function handleOpenSettingsModal() {
   navigateToSettings();
 }
 
-function handleOpenShareModal({ item, track, lineIndex, pauseAudio }) {
-  openShareModal(modalRoot, {
-    item,
-    track,
-    initialLineIndex: lineIndex,
-    onPauseMainAudio: pauseAudio,
-  });
+function handleOpenShareModal({ item, track, lineIndex }) {
+  navigateToShare(item?.id, track?.number ?? null, lineIndex);
 }
 
 async function handleSettingsSaved(updatedSettings) {
@@ -194,6 +191,32 @@ async function renderRoute() {
       onBack: navigateBackFromSettings,
       onSaved: handleSettingsSaved,
     });
+    return;
+  }
+
+  if (route.view === "share") {
+    if (currentView) {
+      currentView.unmount();
+      currentView = null;
+    }
+    try {
+      const item = await fetchItem(route.itemId);
+      const tracks = Array.isArray(item.tracks) ? item.tracks : [];
+      const track =
+        tracks.find((entry) => Number(entry.number) === Number(route.trackNumber)) ||
+        tracks[0] ||
+        null;
+      document.title = `Compartir historia · ${item.artist} — ${track?.title || item.title}`;
+      currentView = mountShareView(appRoot, {
+        item,
+        track,
+        trackNumber: track?.number ?? route.trackNumber ?? null,
+        initialLineIndex: route.lineIndex,
+        onBack: () => navigateBackFromShare(item.id, track?.number ?? route.trackNumber),
+      });
+    } catch {
+      navigateToLibrary();
+    }
     return;
   }
 
