@@ -1,6 +1,16 @@
-# Genius Scraper
+# Stichos
+
+<img src="docs/banner.png" alt="Stichos — Letras sincronizadas con audio" width="100%">
 
 Biblioteca local de letras y reproductor tipo teleprompter. Importa álbumes y canciones, descarga el audio con `yt-dlp` y sincroniza la letra con Whisper (`Groq`, `OpenAI` o local). Incluye editor de letras y tiempos, comparador con Genius y generador de historias verticales.
+
+## Capturas
+
+| Biblioteca | Reproductor |
+| --- | --- |
+| ![Biblioteca](docs/screenshots/library.png) | ![Reproductor](docs/screenshots/player.png) |
+
+![Editor de letra y tiempos](docs/screenshots/editor.png)
 
 ## Funciones
 
@@ -22,8 +32,8 @@ Biblioteca local de letras y reproductor tipo teleprompter. Importa álbumes y c
 ## Inicio rápido
 
 ```bash
-git clone https://github.com/roldvn/genius-scraper.git
-cd genius-scraper
+git clone https://github.com/roldvn/stichos.git
+cd stichos
 uv sync
 uv run server.py
 ```
