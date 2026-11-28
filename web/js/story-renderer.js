@@ -204,7 +204,7 @@ export function buildColorThemes(rawPalette = []) {
       cardBg: "rgba(18, 16, 16, 0.72)",
     },
     {
-      id: "gradient",
+      id: "atmosphere",
       label: "Atmósfera",
       swatch: gradBg1,
       bg1: gradBg1,
@@ -477,19 +477,11 @@ function drawCoverArtworkRect(ctx, coverImg, rect, radius, track, accentColor, b
   if (coverImg) {
     drawImageFit(ctx, coverImg, x, y, w, h, fit);
   } else {
-    const grad = ctx.createLinearGradient(x, y, x + w, y + h);
-    grad.addColorStop(0, "#1f1c1b");
-    grad.addColorStop(1, "#100f0e");
-    ctx.fillStyle = grad;
+    ctx.fillStyle = "#171514";
     ctx.fillRect(x, y, w, h);
 
     const cx = x + w / 2;
     const cy = y + h / 2;
-    const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, base * 0.56);
-    glow.addColorStop(0, rgbaFromHex(accentColor, 0.24));
-    glow.addColorStop(1, "rgba(0, 0, 0, 0)");
-    ctx.fillStyle = glow;
-    ctx.fillRect(x, y, w, h);
 
     ctx.strokeStyle = "rgba(246, 244, 239, 0.1)";
     ctx.lineWidth = Math.max(1.5, base * 0.006);
@@ -735,6 +727,76 @@ function drawFloatingSongCard(ctx, context, coverImg, theme, { x, y, width }) {
   ctx.restore();
 }
 
+function drawPlayerIcon(ctx, kind, cx, cy, color, scale = 1) {
+  const dir = kind === "prev" ? -1 : 1;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.scale(scale, scale);
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 2.8;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(dir * 10, -10);
+  ctx.lineTo(dir * 10, 10);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(dir * 2, 0);
+  ctx.lineTo(-dir * 9, -10);
+  ctx.lineTo(-dir * 9, 10);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawMusicPlayer(ctx, context, theme, { x, y, width }) {
+  const innerW = width;
+  const accentInk = pickInkForBg(theme.accent).ink;
+  const total = Number(context.track?.duration) || Number(context.audio?.start) + Number(context.audio?.duration) || 180;
+  const elapsed = clamp(Number(context.audio?.start) || 0, 0, total);
+  const ratio = total > 0 ? elapsed / total : 0;
+
+  ctx.save();
+  ctx.textBaseline = "middle";
+  ctx.font = `700 36px ${DISPLAY_FONT}`;
+  ctx.fillStyle = theme.ink;
+  ctx.textAlign = "left";
+  ctx.fillText(formatClock(elapsed), x, y + 24);
+  ctx.fillStyle = theme.muted;
+  ctx.textAlign = "right";
+  ctx.fillText(formatClock(total), x + innerW, y + 24);
+  ctx.restore();
+
+  const barY = y + 62;
+  const barHeight = 10;
+  roundedRectPath(ctx, x, barY, innerW, barHeight, barHeight / 2);
+  ctx.fillStyle = theme.isLight ? "rgba(20, 19, 18, 0.16)" : "rgba(246, 244, 239, 0.18)";
+  ctx.fill();
+  if (ratio > 0) {
+    roundedRectPath(ctx, x, barY, Math.max(barHeight, innerW * ratio), barHeight, barHeight / 2);
+    ctx.fillStyle = theme.accent;
+    ctx.fill();
+  }
+
+  const controlsY = y + 128;
+  const centerX = x + width / 2;
+  drawPlayerIcon(ctx, "prev", centerX - 76, controlsY, theme.muted, 1.35);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(centerX, controlsY, 36, 0, Math.PI * 2);
+  ctx.fillStyle = theme.accent;
+  ctx.fill();
+  ctx.fillStyle = accentInk;
+  roundedRectPath(ctx, centerX - 10, controlsY - 13, 8, 26, 2.5);
+  ctx.fill();
+  roundedRectPath(ctx, centerX + 3, controlsY - 13, 8, 26, 2.5);
+  ctx.fill();
+  ctx.restore();
+
+  drawPlayerIcon(ctx, "next", centerX + 76, controlsY, theme.muted, 1.35);
+}
+
 function drawFooterMeta(ctx, context, theme, y = 1755) {
   const meta = [context.track?.album, context.track?.year].filter(Boolean).join(" · ");
   if (!meta) return;
@@ -747,53 +809,28 @@ function drawFooterMeta(ctx, context, theme, y = 1755) {
   ctx.restore();
 }
 
-function drawBackground(ctx, { bgMode, theme, coverImg, customImg, photoScrim = "medium" }) {
+function drawBackground(ctx, { bgMode, theme, coverImg, customImg, photoScrim = "medium", photoFit = "cover" }) {
   if (bgMode === "photo" && customImg) {
-    drawImageCover(ctx, customImg, 0, 0, STORY_WIDTH, STORY_HEIGHT);
-    const scrimStrength = {
-      light: { top: 0.14, mid: 0.1, bot: 0.34 },
-      medium: { top: 0.28, mid: 0.24, bot: 0.54 },
-      strong: { top: 0.45, mid: 0.42, bot: 0.72 },
-    }[photoScrim] || { top: 0.28, mid: 0.24, bot: 0.54 };
-
-    const grad = ctx.createLinearGradient(0, 0, 0, STORY_HEIGHT);
-    grad.addColorStop(0, `rgba(10, 9, 9, ${scrimStrength.top})`);
-    grad.addColorStop(0.5, `rgba(10, 9, 9, ${scrimStrength.mid})`);
-    grad.addColorStop(1, `rgba(10, 9, 9, ${scrimStrength.bot})`);
-    ctx.fillStyle = grad;
+    if (photoFit === "contain") {
+      ctx.fillStyle = theme.bg1;
+      ctx.fillRect(0, 0, STORY_WIDTH, STORY_HEIGHT);
+      drawImageFit(ctx, customImg, 0, 0, STORY_WIDTH, STORY_HEIGHT, "contain");
+    } else {
+      drawImageCover(ctx, customImg, 0, 0, STORY_WIDTH, STORY_HEIGHT);
+    }
+    const scrimAlpha = { light: 0.22, medium: 0.42, strong: 0.62 }[photoScrim] ?? 0.42;
+    ctx.fillStyle = `rgba(10, 9, 9, ${scrimAlpha})`;
     ctx.fillRect(0, 0, STORY_WIDTH, STORY_HEIGHT);
     return;
   }
 
   if ((bgMode === "blur" || bgMode === "photo") && coverImg) {
     drawBlurredCover(ctx, coverImg, STORY_WIDTH, STORY_HEIGHT);
-    const veil = ctx.createLinearGradient(0, 0, 0, STORY_HEIGHT);
-    veil.addColorStop(0, "rgba(10, 9, 9, 0.48)");
-    veil.addColorStop(0.5, "rgba(10, 9, 9, 0.38)");
-    veil.addColorStop(1, "rgba(10, 9, 9, 0.66)");
-    ctx.fillStyle = veil;
+    ctx.fillStyle = "rgba(10, 9, 9, 0.52)";
     ctx.fillRect(0, 0, STORY_WIDTH, STORY_HEIGHT);
   } else {
-    const grad = ctx.createLinearGradient(0, 0, STORY_WIDTH, STORY_HEIGHT);
-    grad.addColorStop(0, theme.bg1);
-    grad.addColorStop(1, theme.bg2);
-    ctx.fillStyle = grad;
+    ctx.fillStyle = theme.bg1;
     ctx.fillRect(0, 0, STORY_WIDTH, STORY_HEIGHT);
-
-    if (!theme.isLight) {
-      const glow = ctx.createRadialGradient(
-        STORY_WIDTH * 0.5,
-        STORY_HEIGHT * 0.36,
-        0,
-        STORY_WIDTH * 0.5,
-        STORY_HEIGHT * 0.36,
-        STORY_WIDTH * 0.85
-      );
-      glow.addColorStop(0, rgbaFromHex(theme.glow, 0.22));
-      glow.addColorStop(1, "rgba(0, 0, 0, 0)");
-      ctx.fillStyle = glow;
-      ctx.fillRect(0, 0, STORY_WIDTH, STORY_HEIGHT);
-    }
   }
 
   const grain = getGrainPattern(ctx);
@@ -812,9 +849,11 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
   const layout = options.layout || "cover";
   const bgMode = options.bgMode || "color";
   const photoScrim = options.photoScrim || "medium";
+  const photoFit = options.photoFit || "cover";
   const cardPosition = options.cardPosition || "bottom";
   const showLyrics = Boolean(options.showLyrics) && Array.isArray(context?.lyrics?.fragment) && context.lyrics.fragment.length > 0;
   const showCoverCard = options.showCoverCard !== false;
+  const showPlayerBar = Boolean(options.showPlayerBar);
 
   const themes = buildColorThemes(context?.palette || []);
   let baseTheme;
@@ -855,6 +894,7 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
     coverImg,
     customImg,
     photoScrim,
+    photoFit,
   });
 
   const verses = showLyrics ? context.lyrics.fragment : [];
@@ -870,23 +910,6 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
         fit: "cover",
         opacity: 1,
       };
-      const coverBase = Math.min(coverRect.width, coverRect.height);
-      const coverCenterX = coverRect.x + coverRect.width / 2;
-      const coverCenterY = coverRect.y + coverRect.height / 2;
-
-      const halo = ctx.createRadialGradient(
-        coverCenterX,
-        coverCenterY,
-        coverBase * 0.2,
-        coverCenterX,
-        coverCenterY,
-        coverBase * 0.72
-      );
-      halo.addColorStop(0, rgbaFromHex(activeTheme.accent, 0.26));
-      halo.addColorStop(1, "rgba(0, 0, 0, 0)");
-      ctx.fillStyle = halo;
-      ctx.fillRect(0, 0, STORY_WIDTH, STORY_HEIGHT);
-
       drawCoverArtworkRect(
         ctx,
         coverImg,
@@ -898,7 +921,13 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
       );
 
       const textAbove = coverRect.y + coverRect.height > 1320;
-      const titleLines = wrapTextLines(ctx, context.track?.title || "", 860, 2);
+      const textCenterX = coverRect.x + coverRect.width / 2;
+      const textMaxWidth = clamp(
+        2 * Math.min(textCenterX, STORY_WIDTH - textCenterX) - 96,
+        320,
+        860
+      );
+      const titleLines = wrapTextLines(ctx, context.track?.title || "", textMaxWidth, 2);
       const titleHeight = titleLines.length * 62;
       const blockHeight = titleHeight + 12 + 30;
       const blockTop = textAbove
@@ -912,15 +941,19 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
       ctx.fillStyle = activeTheme.ink;
       let cursorY = blockTop;
       titleLines.forEach((line) => {
-        ctx.fillText(line, STORY_WIDTH / 2, cursorY);
+        ctx.fillText(line, textCenterX, cursorY);
         cursorY += 62;
       });
 
       ctx.font = `500 30px ${BODY_FONT}`;
       ctx.fillStyle = activeTheme.muted;
       const artistSub = [context.track?.artist, context.track?.album].filter(Boolean).join(" · ");
-      ctx.fillText(truncateLine(ctx, artistSub, 860), STORY_WIDTH / 2, cursorY + 12);
+      ctx.fillText(truncateLine(ctx, artistSub, textMaxWidth), textCenterX, cursorY + 12);
       ctx.restore();
+
+      if (showPlayerBar) {
+        drawMusicPlayer(ctx, context, activeTheme, { x: 80, y: 1560, width: 920 });
+      }
     } else {
       const coverSize = 440;
       const coverX = (STORY_WIDTH - coverSize) / 2;
@@ -953,7 +986,7 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
         x: 96,
         y: 880,
         maxWidth: STORY_WIDTH - 192,
-        maxHeight: 740,
+        maxHeight: showPlayerBar ? 620 : 740,
         align: "center",
         ink: activeTheme.ink,
         accent: activeTheme.accent,
@@ -963,8 +996,14 @@ export async function renderStoryToCanvas(canvas, context, options = {}) {
         useShadow: useTextShadow,
         showAccentBar: true,
       });
+
+      if (showPlayerBar) {
+        drawMusicPlayer(ctx, context, activeTheme, { x: 80, y: 1560, width: 920 });
+      }
     }
-    drawFooterMeta(ctx, context, activeTheme, 1760);
+    if (!showPlayerBar) {
+      drawFooterMeta(ctx, context, activeTheme, 1760);
+    }
   } else if (layout === "lyrics") {
     let bodyTop = 285;
     if (showCoverCard) {
