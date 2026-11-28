@@ -14,3 +14,6 @@ wheels/
 audio/
 sync_cache/
 library/
+
+# Internal development notes
+HANDOFF.md
