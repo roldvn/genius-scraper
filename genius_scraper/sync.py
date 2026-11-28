@@ -40,6 +40,38 @@ YT_SEARCH_MIN_SCORE = 60.0
 MAX_WHISPER_UPLOAD_BYTES = 24 * 1024 * 1024
 WHISPER_CHUNK_SECONDS = 10 * 60.0
 
+# Transcripción con cambio de idioma dentro de una misma pista (p. ej. un
+# intro hablado en inglés dentro de una canción en español). Whisper detecta
+# un único idioma para todo el audio y suele traducir el tramo distinto, así
+# que troceamos en ventanas cortas y dejamos que cada una detecte el suyo.
+MULTILINGUAL_WINDOW_SECONDS = 12.0
+MULTILINGUAL_OVERLAP_SECONDS = 2.0
+# Solo aceptamos como idioma secundario el inglés (y el español si la pista
+# está mayormente en inglés). Así una detección errónea nunca introduce ruso,
+# chino u otro idioma raro.
+SECONDARY_SAFE_LANGUAGES = {"en"}
+
+LANGUAGE_NAME_TO_CODE = {
+    "spanish": "es",
+    "english": "en",
+    "french": "fr",
+    "portuguese": "pt",
+    "italian": "it",
+    "german": "de",
+    "russian": "ru",
+    "japanese": "ja",
+    "chinese": "zh",
+    "korean": "ko",
+    "arabic": "ar",
+    "dutch": "nl",
+    "polish": "pl",
+    "turkish": "tr",
+    "ukrainian": "uk",
+    "catalan": "ca",
+    "galician": "gl",
+    "basque": "eu",
+}
+
 SPANISH_CONTRACTIONS = {
     "pa": "para",
     "pal": "para",
@@ -94,6 +126,18 @@ def format_ts(seconds: float) -> str:
 def strip_accents(text: str) -> str:
     normalized = unicodedata.normalize("NFKD", text)
     return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+
+
+def language_code(value: str | None) -> str | None:
+    """Normaliza el idioma devuelto por Whisper ('Spanish', 'en-US'...) a un código ISO corto."""
+    if not value:
+        return None
+    raw = str(value).strip().lower()
+    if not raw:
+        return None
+    if raw in LANGUAGE_NAME_TO_CODE:
+        return LANGUAGE_NAME_TO_CODE[raw]
+    return raw[:2]
 
 
 def normalize_phonetic(token: str) -> str:
@@ -630,7 +674,7 @@ def _transcribe_local_whisper(
             model = WhisperModel(model_name, device=dev, compute_type=ct)
             _LOCAL_MODEL_CACHE[cache_key] = model
 
-        segments_iter, _ = model.transcribe(
+        segments_iter, info = model.transcribe(
             str(audio_path),
             language=language or None,
             initial_prompt=prompt or None,
@@ -653,7 +697,11 @@ def _transcribe_local_whisper(
                         "start": float(w.start),
                         "end": float(w.end),
                     })
-        return {"words": words, "segments": segments}
+        return {
+            "words": words,
+            "segments": segments,
+            "language": getattr(info, "language", None),
+        }
 
     import whisper
 
@@ -687,7 +735,11 @@ def _transcribe_local_whisper(
                     "start": float(w.get("start", 0.0)),
                     "end": float(w.get("end", 0.0)),
                 })
-    return {"words": words, "segments": segments}
+    return {
+        "words": words,
+        "segments": segments,
+        "language": res.get("language"),
+    }
 
 
 def transcribe_audio(
@@ -745,6 +797,183 @@ def transcribe_audio(
         )
 
     raise RuntimeError(f"Proveedor Whisper desconocido: {provider}")
+
+
+def _multilingual_windows(
+    duration: float,
+    window_seconds: float = MULTILINGUAL_WINDOW_SECONDS,
+    overlap_seconds: float = MULTILINGUAL_OVERLAP_SECONDS,
+) -> list[tuple[float, float]]:
+    """Divide la pista en ventanas solapadas que no crucen de golpe un cambio de idioma."""
+    if duration <= 0:
+        return []
+    if duration <= window_seconds:
+        return [(0.0, duration)]
+    step = max(1.0, window_seconds - overlap_seconds)
+    windows: list[tuple[float, float]] = []
+    start = 0.0
+    while start < duration:
+        end = min(duration, start + window_seconds)
+        windows.append((start, end))
+        if end >= duration:
+            break
+        start += step
+    return windows
+
+
+def _merge_overlapping_words(
+    merged: list[dict],
+    new_words: list[dict],
+    overlap_start: float,
+    overlap_end: float,
+    replace_overlap: bool = False,
+    tolerance: float = 0.75,
+) -> list[dict]:
+    """Fusiona palabras de dos ventanas solapadas sin duplicar el tramo común."""
+    if not merged:
+        return list(new_words)
+    if not new_words:
+        return merged
+
+    if replace_overlap:
+        cut = overlap_start - 0.01
+        merged = [w for w in merged if w["start"] < cut]
+        merged.extend(w for w in new_words if w["start"] >= cut)
+        return merged
+
+    left_region = [
+        w for w in merged
+        if w["end"] >= overlap_start - tolerance and w["start"] <= overlap_end + tolerance
+    ]
+    right_region = [w for w in new_words if w["start"] <= overlap_end + tolerance]
+    if not left_region or not right_region:
+        merged.extend(new_words)
+        return merged
+
+    left_keys = [_word_token_key(w["word"]) for w in left_region]
+    right_keys = [_word_token_key(w["word"]) for w in right_region]
+    max_k = min(15, len(left_keys), len(right_keys))
+    for k in range(max_k, 0, -1):
+        suffix = left_keys[-k:]
+        limit = min(len(right_keys) - k, 6)
+        for rs in range(0, limit + 1):
+            if right_keys[rs:rs + k] == suffix:
+                merged.extend(right_region[rs + k:])
+                merged.extend(new_words[len(right_region):])
+                return merged
+
+    cutoff = float(merged[-1]["end"])
+    merged.extend(w for w in right_region if w["start"] >= cutoff - 0.15)
+    merged.extend(new_words[len(right_region):])
+    return merged
+
+
+def transcribe_audio_multilingual(
+    audio_path: Path,
+    prompt: str = "",
+    temperature: str = "0",
+    settings: dict | None = None,
+    window_seconds: float = MULTILINGUAL_WINDOW_SECONDS,
+    overlap_seconds: float = MULTILINGUAL_OVERLAP_SECONDS,
+) -> dict:
+    """Transcribe por ventanas conservando el idioma original de cada tramo.
+
+    Whisper detecta un único idioma para todo el audio, así que un intro en
+    inglés dentro de una canción en español acaba traducido. Aquí cada ventana
+    detecta su idioma y solo se acepta un cambio si es a un idioma seguro
+    (SECONDARY_SAFE_LANGUAGES). Si la detección es dudosa se re-transcribe con
+    el idioma dominante para no colar idiomas espurios.
+    """
+    duration = probe_duration(audio_path)
+    windows = _multilingual_windows(duration, window_seconds, overlap_seconds)
+    if len(windows) <= 1:
+        return transcribe_audio(
+            audio_path,
+            prompt=prompt,
+            language=None,
+            temperature=temperature,
+            settings=settings,
+        )
+
+    results: list[dict] = []
+    chunk_paths: list[Path] = []
+    with tempfile.TemporaryDirectory(prefix="whisper-multiling-") as tmpdir:
+        for idx, (start, end) in enumerate(windows):
+            chunk = Path(tmpdir) / f"win-{idx:03d}.mp3"
+            slice_audio_window(audio_path, start, end, chunk)
+            chunk_paths.append(chunk)
+            resp = transcribe_audio(
+                chunk,
+                prompt=prompt,
+                language=None,
+                temperature=temperature,
+                settings=settings,
+            )
+            results.append({
+                "start": start,
+                "end": end,
+                "resp": resp,
+                "lang": language_code(resp.get("language")),
+            })
+
+        weights: dict[str, float] = {}
+        for item in results:
+            lang = item["lang"]
+            if lang:
+                weights[lang] = weights.get(lang, 0.0) + (item["end"] - item["start"])
+        dominant = max(weights, key=weights.get) if weights else None
+
+        if dominant:
+            accepted_languages = SECONDARY_SAFE_LANGUAGES | {dominant}
+            if dominant == "en":
+                accepted_languages.add("es")
+            for item, chunk in zip(results, chunk_paths):
+                lang = item["lang"]
+                short = (item["end"] - item["start"]) < 4.0
+                accepted = lang is None or lang in accepted_languages
+                if short and lang != dominant:
+                    accepted = False
+                if accepted:
+                    continue
+                item["resp"] = transcribe_audio(
+                    chunk,
+                    prompt=prompt,
+                    language=dominant,
+                    temperature=temperature,
+                    settings=settings,
+                )
+                item["lang"] = dominant
+
+        merged_words: list[dict] = []
+        prev_end = 0.0
+        prev_lang: str | None = None
+        for item in results:
+            words = [
+                w for w in extract_words(item["resp"], offset=item["start"])
+                if any(ch.isalnum() for ch in w["word"])
+            ]
+            replace_overlap = bool(prev_lang and item["lang"] and item["lang"] != prev_lang)
+            merged_words = _merge_overlapping_words(
+                merged_words,
+                words,
+                overlap_start=item["start"],
+                overlap_end=prev_end,
+                replace_overlap=replace_overlap,
+            )
+            prev_end = item["end"]
+            prev_lang = item["lang"]
+
+    merged_words.sort(key=lambda w: (w["start"], w["end"]))
+    merged_words = filter_whisper_bursts(merged_words)
+    merged_segments = _split_words_into_lines(merged_words)
+    text = " ".join(s["text"] for s in merged_segments).strip()
+
+    return {
+        "text": text,
+        "language": dominant,
+        "words": merged_words,
+        "segments": merged_segments,
+    }
 
 
 def test_whisper_backend(override: dict | None = None) -> dict:
@@ -1815,7 +2044,8 @@ def _split_words_into_lines(words: list[dict], max_words: int = 12, pause_gap: f
     for w in words[1:]:
         prev = groups[-1][-1]
         gap = float(w["start"]) - float(prev["end"])
-        if gap >= pause_gap or len(groups[-1]) >= max_words:
+        sentence_end = bool(re.search(r"[.!?…][\"'”’)]?$", str(prev["word"]).strip()))
+        if gap >= pause_gap or len(groups[-1]) >= max_words or sentence_end:
             groups.append([w])
         else:
             groups[-1].append(w)
@@ -1866,8 +2096,11 @@ def whisper_response_to_draft_lines(resp: dict, duration: float) -> list[dict]:
     prev_start = -0.15
     for idx, item in enumerate(draft):
         st = max(0.0, float(item["start"]))
-        if st < prev_start + 0.12:
-            st = prev_start + 0.12
+        floor = prev_start + 0.12
+        if out:
+            floor = max(floor, out[-1]["end"] + 0.02)
+        if st < floor:
+            st = floor
         st = min(st, max(0.0, duration - 0.2))
         en = min(duration, max(st + 0.2, float(item["end"])))
         prev_start = st
@@ -1975,7 +2208,11 @@ def transcribe_item_track_draft(
     if draft_json_path.exists() and not force_transcribe:
         resp = json.loads(draft_json_path.read_text(encoding="utf-8"))
     else:
-        resp = transcribe_audio(mp3_16k, prompt="", language=forced_language, settings=settings)
+        if forced_language:
+            resp = transcribe_audio(mp3_16k, prompt="", language=forced_language, settings=settings)
+        else:
+            print("Transcribiendo por ventanas para conservar los idiomas originales...")
+            resp = transcribe_audio_multilingual(mp3_16k, prompt="", settings=settings)
         sync_cache_dir.mkdir(parents=True, exist_ok=True)
         draft_json_path.write_text(json.dumps(resp, ensure_ascii=False, indent=2), encoding="utf-8")
 
