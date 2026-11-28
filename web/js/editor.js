@@ -9,6 +9,7 @@ import {
   refreshItemCover,
   refreshTrackGenius,
   revertTrackToGenius,
+  submitSync,
   submitTranscribeTrack,
   updateItemMetadata,
   updateTrackLyrics,
@@ -35,6 +36,55 @@ function formatClock(sec) {
   return `${pad2(m)}:${pad2(s)}`;
 }
 
+function formatClockPrecise(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return "--:--.--";
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  const cs = Math.floor((sec - Math.floor(sec)) * 100);
+  return `${pad2(m)}:${pad2(s)}.${pad2(cs)}`;
+}
+
+function makeTimingsPreview(track) {
+  const lines = (track?.lines || []).filter(
+    (line) => Number.isFinite(Number(line.start)) && String(line.text || "").trim()
+  );
+  if (!lines.length) return null;
+
+  const details = document.createElement("details");
+  details.className = "lyrics-timings";
+  details.open = true;
+
+  const summary = document.createElement("summary");
+  summary.className = "lyrics-timings-summary";
+  summary.textContent = `Marcas de tiempo actuales · ${lines.length} versos`;
+  details.appendChild(summary);
+
+  const list = document.createElement("ol");
+  list.className = "lyrics-timings-list";
+  lines.forEach((line) => {
+    const row = document.createElement("li");
+    row.className = "lyrics-timings-row";
+
+    const time = document.createElement("span");
+    time.className = "lyrics-timings-time";
+    time.textContent = `${formatClockPrecise(Number(line.start))} → ${formatClockPrecise(Number(line.end))}`;
+
+    const text = document.createElement("span");
+    text.className = "lyrics-timings-text";
+    text.textContent = line.text;
+
+    if (Number.isFinite(Number(line.confidence))) {
+      row.title = `Confianza ${Math.round(Number(line.confidence) * 100)}%`;
+    }
+
+    row.appendChild(time);
+    row.appendChild(text);
+    list.appendChild(row);
+  });
+  details.appendChild(list);
+  return details;
+}
+
 export function mountEditor(
   container,
   itemId,
@@ -53,6 +103,7 @@ export function mountEditor(
   let diffRowByLine = new Map();
   let activeDiffRowEl = null;
   let timingPanel = null;
+  let pendingRealignTrack = null;
 
   const shell = document.createElement("div");
   shell.className = "editor-shell";
@@ -475,6 +526,27 @@ export function mountEditor(
       editsAudio.pause();
     }
   }
+
+  function stopEditorPlayback() {
+    if (!editsAudio) return;
+    stopAt = null;
+    if (!editsAudio.paused) editsAudio.pause();
+    updateEditorPlayerUI();
+  }
+
+  function handleEditorShortcut(e) {
+    if (e.key !== "Escape" || e.defaultPrevented || appState.modalOpen) return;
+    if (activeTab === "timing" || !editsAudio?.getAttribute("src")) return;
+    e.preventDefault();
+    if (editsAudio.paused) {
+      stopAt = null;
+      if (editsAudio.ended) editsAudio.currentTime = 0;
+      editsAudio.play().catch(() => {});
+    } else {
+      stopEditorPlayback();
+    }
+  }
+  document.addEventListener("keydown", handleEditorShortcut);
 
   function playEditorLine(index) {
     const track = currentTrack();
@@ -935,7 +1007,7 @@ export function mountEditor(
     const hint = document.createElement("div");
     hint.className = "settings-note";
     hint.textContent =
-      "Tu versión es siempre la principal en el reproductor. Usa líneas entre corchetes como [Verso 1] o [Estribillo] para separar secciones; las marcas de tiempo ya sincronizadas se conservarán automáticamente.";
+      "Tu versión es siempre la principal en el reproductor. Usa líneas entre corchetes como [Verso 1] o [Estribillo] para separar secciones; las marcas de tiempo ya sincronizadas se conservarán automáticamente. Cuando termines de pulir la letra, pulsa «Reajustar tiempos con esta letra» para que Whisper recalcule los tiempos y las marcas de palabra usando tu texto exacto. Pulsa Esc para parar el audio y Esc otra vez para reanudarlo sin usar el ratón.";
 
     const textarea = document.createElement("textarea");
     textarea.className = "lyrics-textarea";
@@ -986,7 +1058,8 @@ export function mountEditor(
     openStudioBtn.type = "button";
     openStudioBtn.className = "secondary-btn";
     openStudioBtn.appendChild(icon("mic", 14));
-    openStudioBtn.appendChild(document.createTextNode("Ajustar tiempos"));
+    openStudioBtn.appendChild(document.createTextNode("Abrir estudio de tiempos"));
+    openStudioBtn.title = "Abre la pestaña de tiempos para ajustarlos manualmente verso a verso";
     openStudioBtn.addEventListener("click", () => switchTab("timing"));
 
     const aiBtn = document.createElement("button");
@@ -1011,6 +1084,48 @@ export function mountEditor(
         errMsg.textContent = err.message || "No se pudo formatear la letra.";
       } finally {
         aiBtn.disabled = false;
+      }
+    });
+
+    const alignBtn = document.createElement("button");
+    alignBtn.type = "button";
+    alignBtn.className = "secondary-btn";
+    alignBtn.appendChild(icon("refreshCw", 14));
+    alignBtn.appendChild(document.createTextNode("Reajustar tiempos con esta letra"));
+    alignBtn.disabled = !appState.syncReady;
+    alignBtn.title =
+      "Vuelve a pasar Whisper usando la letra actual para recalcular tiempos y marcas de palabra sin cambiar el texto";
+    alignBtn.addEventListener("click", async () => {
+      if (!track) return;
+      const ok = await confirmDialog({
+        title: "Reajustar tiempos con esta letra",
+        message: `Se volverá a transcribir el audio de "${track.title}" con Whisper tomando como referencia tu letra actual para recalcular los tiempos y las marcas de cada palabra. El texto no se modificará. Puede tardar unos minutos. ¿Continuar?`,
+        confirmLabel: "Reajustar",
+      });
+      if (!ok) return;
+      alignBtn.disabled = true;
+      errMsg.hidden = false;
+      errMsg.className = "modal-status";
+      errMsg.textContent = "Guardando letra y lanzando Whisper...";
+      try {
+        if (textarea.value.trim() !== (track.rawText || "").trim()) {
+          item = await updateTrackLyrics(item.id, track.number, textarea.value);
+          if (onItemChanged) await onItemChanged(item);
+        }
+        pendingRealignTrack = track.number;
+        const resp = await submitSync(item.id, {
+          trackNumber: track.number,
+          forceTranscribe: true,
+        });
+        if (onJobStarted) onJobStarted(resp.job);
+        errMsg.textContent =
+          "Reajustando tiempos con Whisper... el editor se actualizará al terminar.";
+      } catch (err) {
+        pendingRealignTrack = null;
+        errMsg.className = "modal-status is-error";
+        errMsg.textContent = err.message || "No se pudo lanzar el reajuste de tiempos.";
+      } finally {
+        alignBtn.disabled = !appState.syncReady;
       }
     });
 
@@ -1049,6 +1164,7 @@ export function mountEditor(
     leftBtns.appendChild(compareBtn);
     leftBtns.appendChild(openStudioBtn);
     leftBtns.appendChild(aiBtn);
+    leftBtns.appendChild(alignBtn);
     leftBtns.appendChild(retranscribeBtn);
 
     const rightBtns = document.createElement("div");
@@ -1083,8 +1199,11 @@ export function mountEditor(
     actions.appendChild(leftBtns);
     actions.appendChild(rightBtns);
 
+    const timingsPreview = makeTimingsPreview(track);
+
     card.appendChild(hint);
     card.appendChild(textarea);
+    if (timingsPreview) card.appendChild(timingsPreview);
     card.appendChild(errMsg);
     card.appendChild(actions);
 
@@ -1474,9 +1593,22 @@ export function mountEditor(
       item = nextItem;
       heading.textContent = `${item.artist} — ${item.title}`;
       setEditorTrack(currentTrack());
+      const realignFinished = pendingRealignTrack != null && pendingRealignTrack === selectedTrackNum;
+      pendingRealignTrack = null;
       renderActiveTab();
+      if (realignFinished) {
+        showSaved("Tiempos actualizados");
+        requestAnimationFrame(() => {
+          const preview = body.querySelector(".lyrics-timings");
+          if (!preview) return;
+          preview.classList.add("is-updated");
+          preview.scrollIntoView({ behavior: "smooth", block: "center" });
+          setTimeout(() => preview.classList.remove("is-updated"), 2200);
+        });
+      }
     },
     unmount() {
+      document.removeEventListener("keydown", handleEditorShortcut);
       if (feedbackTimer) clearTimeout(feedbackTimer);
       if (timingPanel) {
         timingPanel.unmount();
