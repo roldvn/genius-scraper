@@ -1,9 +1,12 @@
 [project]
 name = "genius"
 version = "0.1.0"
-description = "Add your description here"
+description = "Biblioteca local de letras sincronizadas y reproductor tipo teleprompter."
 readme = "README.md"
 requires-python = ">=3.12"
+
+[project.urls]
+Repository = "https://github.com/roldvn/genius-scraper"
 dependencies = [
     "beautifulsoup4>=4.14.3",
     "fastapi>=0.165.0",

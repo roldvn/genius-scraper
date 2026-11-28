@@ -1,44 +1,65 @@
-# Genius Scraper — Biblioteca & Teleprompter
+# Genius Scraper
 
-Aplicación web local y CLI para importar álbumes y canciones desde **Genius** (con portada, tracklist y letras) y sincronizarlos opcionalmente con su audio mediante **yt-dlp**, **ffmpeg** y **Groq Whisper** (`whisper-large-v3`).
+Biblioteca local de letras y reproductor tipo teleprompter. Importa álbumes y canciones, descarga el audio con `yt-dlp` y sincroniza la letra con Whisper (`Groq`, `OpenAI` o local). Incluye editor de letras y tiempos, comparador con Genius y generador de historias verticales.
+
+## Funciones
+
+- Importación desde Genius, Spotify, SoundCloud, YouTube o un archivo de audio local.
+- Biblioteca con portadas, búsqueda y filtros.
+- Reproductor con letra sincronizada, modo teleprompter y marcas de tiempo por palabra.
+- Transcripción con Whisper y reajuste de tiempos usando la letra ya corregida.
+- Editor de metadatos, portada, letra, diff contra Genius y estudio de tiempos.
+- Historias 9:16 para compartir con audio y texto.
+- PWA instalable.
 
 ## Requisitos
 
 - Python 3.12+ y [uv](https://docs.astral.sh/uv/)
-- `ffmpeg` y `node` (para `yt-dlp` y extracción de audio)
-- Variable `GROQ_API_KEY` en `.env` (opcional; necesaria solo para sincronizar audio automáticamente)
+- `ffmpeg`
+- Opcional: `node` para que `yt-dlp` resuelva vídeos de YouTube
+- Una API key de Groq u OpenAI, o Whisper en local con `faster-whisper`
 
-## Uso (Aplicación Web)
+## Inicio rápido
 
 ```bash
+git clone https://github.com/roldvn/genius-scraper.git
+cd genius-scraper
+uv sync
 uv run server.py
-# o usando la CLI:
-uv run cli.py serve --port 8001
 ```
 
-Abre `http://127.0.0.1:8001` en el navegador:
+Abre <http://127.0.0.1:8001>.
 
-- **Biblioteca**: visualiza álbumes y canciones con sus portadas, filtra por tipo o texto, lanza sincronizaciones o elimina elementos.
-- **+ Añadir**: busca directamente en Genius (álbumes o canciones) o pega una URL de Genius / indica artista y título.
-- **Teleprompter**: reproducción sincronizada con el audio (`Espacio`), calibración manual (`[` / `]`), cambio entre modo teleprompter y letra completa (`V`), y selector de pistas (`L`).
+## Configuración
 
-## Uso (CLI)
+Los ajustes se guardan en `library/settings.json` desde la pantalla de Ajustes. También puedes definir las claves en `.env`:
 
 ```bash
-# Listar elementos en la biblioteca
-uv run cli.py list
-
-# Añadir un álbum (solo letras y portada, o con --sync para audio)
-uv run cli.py add-album --artist "Artista" --title "Álbum"
-uv run cli.py add-album --url "https://genius.com/albums/..." --sync
-
-# Añadir una canción suelta
-uv run cli.py add-song --artist "Artista" --title "Canción" --sync
-
-# Sincronizar un ítem ya guardado
-uv run cli.py sync <item_id> --only-unsynced
-uv run cli.py sync <item_id> --track 1
-
-# Obtener rápidamente una letra en consola
-uv run main.py "Artista" "Canción"
+GROQ_API_KEY=...
+OPENAI_API_KEY=...
+SPOTIFY_CLIENT_ID=...
+SPOTIFY_CLIENT_SECRET=...
 ```
+
+Sin claves de Whisper la biblioteca y el reproductor funcionan, pero la sincronización automática no.
+
+Para Whisper local:
+
+```bash
+uv add faster-whisper
+```
+
+## CLI
+
+```bash
+uv run cli.py serve --port 8001
+uv run cli.py list
+uv run cli.py add-album --artist "Artista" --title "Álbum" --sync
+uv run cli.py add-song --artist "Artista" --title "Canción" --sync
+uv run cli.py sync <item_id> --track 1
+uv run cli.py backfill-words
+```
+
+## Datos
+
+`library/` contiene la configuración, los audios descargados y los metadatos de la biblioteca. Está excluido de Git.
