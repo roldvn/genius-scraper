@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "Letras sincronizadas",
-  "short_name": "Letras",
+  "name": "Stichos — Letras sincronizadas",
+  "short_name": "Stichos",
   "description": "Biblioteca y teleprompter de letras sincronizadas con audio.",
   "lang": "es",
   "start_url": "/",

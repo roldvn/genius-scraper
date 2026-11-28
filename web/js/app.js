@@ -186,7 +186,7 @@ async function renderRoute() {
       currentView.unmount();
       currentView = null;
     }
-    document.title = "Configuración";
+    document.title = "Configuración — Stichos";
     currentView = mountSettings(appRoot, {
       onBack: navigateBackFromSettings,
       onSaved: handleSettingsSaved,
@@ -225,7 +225,7 @@ async function renderRoute() {
       currentView.unmount();
       currentView = null;
     }
-    document.title = "Editar";
+    document.title = "Editar — Stichos";
     currentView = mountEditor(appRoot, route.itemId, route.trackNumber, {
       onBack: navigateBackFromEditor,
       initialTab: route.initialTab,
@@ -272,7 +272,7 @@ async function renderRoute() {
     currentView = null;
   }
 
-  document.title = "Letras sincronizadas";
+  document.title = "Stichos";
   currentView = mountLibrary(appRoot, {
     onOpenAddModal: handleOpenAddModal,
     onOpenSettingsModal: handleOpenSettingsModal,

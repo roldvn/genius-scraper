@@ -14,7 +14,7 @@ export function mountLibrary(container, callbacks) {
   titleGroup.className = "library-title-group";
   const kicker = document.createElement("span");
   kicker.className = "library-kicker";
-  kicker.textContent = "Letras y Audio";
+  kicker.textContent = "Stichos";
   const h1 = document.createElement("h1");
   h1.className = "library-title";
   h1.textContent = "Biblioteca";

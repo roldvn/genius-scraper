@@ -61,7 +61,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="Genius Scraper — Biblioteca", lifespan=lifespan)
+app = FastAPI(title="Stichos — Biblioteca", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
 

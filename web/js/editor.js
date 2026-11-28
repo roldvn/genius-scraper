@@ -127,7 +127,7 @@ export function mountEditor(
   titleGroup.className = "editor-title-group";
   const kicker = document.createElement("span");
   kicker.className = "editor-kicker";
-  kicker.textContent = "Editor";
+  kicker.textContent = "Stichos · Editor";
   const heading = document.createElement("h1");
   heading.className = "editor-title";
   heading.textContent = "Cargando...";
